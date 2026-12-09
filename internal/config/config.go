@@ -11,6 +11,7 @@ import (
 
 type Config struct {
 	ListenAddr       string
+	PublicURL        string
 	DataDir          string
 	ConfigDir        string
 	PodmanBinary     string
@@ -42,6 +43,7 @@ func Load() (Config, error) {
 	}
 	c := Config{
 		ListenAddr: env("PODPLOY_LISTEN_ADDR", "127.0.0.1:8100"),
+		PublicURL:  env("PODPLOY_PUBLIC_URL", ""),
 		DataDir:    dataDir, ConfigDir: configDir,
 		PodmanBinary:     env("PODPLOY_PODMAN_BINARY", "podman"),
 		GitBinary:        env("PODPLOY_GIT_BINARY", "git"),

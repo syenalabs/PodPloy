@@ -254,6 +254,7 @@ func Migrate(d *DB) error {
 		`CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS backups (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, resource_name TEXT NOT NULL, file_path TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS registries (id INTEGER PRIMARY KEY AUTOINCREMENT, registry TEXT NOT NULL UNIQUE, username TEXT NOT NULL, auth_enc TEXT NOT NULL, created_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS git_connections (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', name TEXT NOT NULL DEFAULT '', base_url TEXT NOT NULL DEFAULT '', app_id INTEGER NOT NULL DEFAULT 0, app_slug TEXT NOT NULL DEFAULT '', html_url TEXT NOT NULL DEFAULT '', client_id TEXT NOT NULL DEFAULT '', client_secret_enc TEXT NOT NULL DEFAULT '', private_key_enc TEXT NOT NULL DEFAULT '', webhook_secret_enc TEXT NOT NULL DEFAULT '', access_token_enc TEXT NOT NULL DEFAULT '', refresh_token_enc TEXT NOT NULL DEFAULT '', token_expires_at TEXT NOT NULL DEFAULT '', account_login TEXT NOT NULL DEFAULT '', oauth_state TEXT NOT NULL DEFAULT '', state_expires_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS idx_deployments_app ON deployments(app_id, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(id DESC)`,
@@ -294,6 +295,36 @@ func Migrate(d *DB) error {
 	}
 	if !hasScheduledAt {
 		if _, err := d.Exec(`ALTER TABLE deployments ADD COLUMN scheduled_at TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if err := addMissingColumns(d, "repositories", [][2]string{
+		{"auth_type", `ALTER TABLE repositories ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'token'`},
+		{"connection_id", `ALTER TABLE repositories ADD COLUMN connection_id INTEGER NOT NULL DEFAULT 0`},
+		{"installation_id", `ALTER TABLE repositories ADD COLUMN installation_id INTEGER NOT NULL DEFAULT 0`},
+		{"full_name", `ALTER TABLE repositories ADD COLUMN full_name TEXT NOT NULL DEFAULT ''`},
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// addMissingColumns runs each ALTER statement whose column is not present yet,
+// so upgrades of existing databases stay non-destructive.
+func addMissingColumns(d *DB, table string, cols [][2]string) error {
+	existing, err := d.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for _, col := range existing {
+		have[fmt.Sprint(col["name"])] = true
+	}
+	for _, c := range cols {
+		if have[c[0]] {
+			continue
+		}
+		if _, err := d.Exec(c[1]); err != nil {
 			return err
 		}
 	}

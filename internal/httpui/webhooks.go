@@ -69,29 +69,38 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request, provider 
 		writeJSON(w, 202, map[string]any{"ok": true, "ignored": true, "reason": "event is not push"})
 		return
 	}
-	var payload struct {
-		Ref        string `json:"ref"`
-		After      string `json:"after"`
-		Repository struct {
-			FullName string `json:"full_name"`
-		} `json:"repository"`
-	}
+	var payload pushPayload
 	if e = json.Unmarshal(body, &payload); e != nil {
 		writeError(w, 400, "invalid webhook JSON")
 		return
 	}
-	if !strings.HasPrefix(payload.Ref, "refs/heads/") {
-		writeJSON(w, 202, map[string]any{"ok": true, "ignored": true, "reason": "not a branch push"})
+	queued, waiting, ignored := s.triggerPush(id, provider, payload)
+	if ignored != "" {
+		writeJSON(w, 202, map[string]any{"ok": true, "ignored": true, "reason": ignored})
 		return
+	}
+	writeJSON(w, 202, map[string]any{"ok": true, "queued": queued, "waiting_approval": waiting, "commit": payload.After})
+}
+
+type pushPayload struct {
+	Ref        string `json:"ref"`
+	After      string `json:"after"`
+	Repository struct {
+		FullName string `json:"full_name"`
+	} `json:"repository"`
+}
+
+// triggerPush queues deployments for every auto-deploy app on the pushed
+// branch of a repository. A non-empty reason means the push was ignored.
+func (s *Server) triggerPush(id int64, provider string, payload pushPayload) (queued, waiting int, ignored string) {
+	if !strings.HasPrefix(payload.Ref, "refs/heads/") {
+		return 0, 0, "not a branch push"
 	}
 	branch := strings.TrimPrefix(payload.Ref, "refs/heads/")
 	apps, e := s.DB.Query(`SELECT id,branch,auto_deploy FROM apps WHERE repo_id=?`, id)
 	if e != nil {
-		writeError(w, 500, e.Error())
-		return
+		return 0, 0, "database error: " + e.Error()
 	}
-	queued := 0
-	waiting := 0
 	for _, a := range apps {
 		if str(a["branch"]) != branch || iv(a["auto_deploy"]) != 1 {
 			continue
@@ -107,5 +116,5 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request, provider 
 		}
 	}
 	s.auditEvent("webhook", provider+".push", strconv.FormatInt(id, 10), fmt.Sprintf("%s branch %s; queued=%d approval=%d", payload.Repository.FullName, branch, queued, waiting))
-	writeJSON(w, 202, map[string]any{"ok": true, "queued": queued, "waiting_approval": waiting, "commit": payload.After})
+	return queued, waiting, ""
 }

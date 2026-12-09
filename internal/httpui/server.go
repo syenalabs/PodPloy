@@ -16,6 +16,7 @@ import (
 	"github.com/syenalabs/podploy/internal/config"
 	"github.com/syenalabs/podploy/internal/deploy"
 	"github.com/syenalabs/podploy/internal/edge"
+	"github.com/syenalabs/podploy/internal/gitauth"
 	"github.com/syenalabs/podploy/internal/podman"
 	"github.com/syenalabs/podploy/internal/security"
 	"github.com/syenalabs/podploy/internal/store"
@@ -32,6 +33,7 @@ type Server struct {
 	Worker        *deploy.Worker
 	Edge          edge.Manager
 	Mux           *http.ServeMux
+	Git           *gitauth.Service
 	eventsMu      sync.RWMutex
 	subscribers   map[chan []byte]struct{}
 	loginMu       sync.Mutex
@@ -46,7 +48,13 @@ type loginAttempt struct {
 
 func New(cfg config.Config, db *store.DB, key []byte, pc podman.Client, worker *deploy.Worker) *Server {
 	s := &Server{Cfg: cfg, DB: db, Key: key, Podman: pc, Worker: worker, Edge: edge.Manager{Cfg: cfg, Podman: pc}, Mux: http.NewServeMux(), subscribers: make(map[chan []byte]struct{}), loginAttempts: make(map[string]loginAttempt)}
+	if worker != nil && worker.Git != nil {
+		s.Git = worker.Git
+	} else {
+		s.Git = gitauth.New(db, key)
+	}
 	s.routes()
+	s.gitRoutes()
 	if worker != nil {
 		worker.OnEvent = s.publishEvent
 	}

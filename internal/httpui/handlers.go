@@ -417,7 +417,7 @@ func (s *Server) networkRemove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) repositories(w http.ResponseWriter, r *http.Request) {
-	rows, e := s.DB.Query(`SELECT id,name,provider,clone_url,default_branch,username,CASE WHEN token_enc!='' THEN 1 ELSE 0 END AS has_token,CASE WHEN webhook_secret_enc!='' THEN 1 ELSE 0 END AS has_webhook,created_at FROM repositories ORDER BY id DESC`)
+	rows, e := s.DB.Query(`SELECT id,name,provider,clone_url,default_branch,username,auth_type,full_name,connection_id,CASE WHEN token_enc!='' THEN 1 ELSE 0 END AS has_token,CASE WHEN webhook_secret_enc!='' THEN 1 ELSE 0 END AS has_webhook,created_at FROM repositories ORDER BY id DESC`)
 	if e != nil {
 		writeError(w, 500, e.Error())
 		return
@@ -508,26 +508,22 @@ func (s *Server) repositoryRemove(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) repositoryTest(w http.ResponseWriter, r *http.Request) {
 	id := pathID(r.PathValue("id"))
-	rows, e := s.DB.Query(`SELECT provider,clone_url,username,token_enc FROM repositories WHERE id=?`, id)
+	rows, e := s.DB.Query(`SELECT clone_url FROM repositories WHERE id=?`, id)
 	if e != nil || len(rows) == 0 {
 		writeError(w, 404, "repository not found")
 		return
 	}
-	token, e := security.Decrypt(s.Key, str(rows[0]["token_enc"]))
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	u, token, e := s.Git.RepoCredentials(ctx, id)
 	if e != nil {
-		writeError(w, 500, e.Error())
+		writeError(w, 502, e.Error())
 		return
 	}
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if token != "" {
-		u := str(rows[0]["username"])
-		if u == "" {
-			u = "x-access-token"
-		}
 		env = append(env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraheader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+basic(u, token))
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", "ls-remote", "--heads", str(rows[0]["clone_url"]))
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/syenalabs/podploy/internal/config"
+	"github.com/syenalabs/podploy/internal/gitauth"
 	"github.com/syenalabs/podploy/internal/podman"
 	"github.com/syenalabs/podploy/internal/security"
 	"github.com/syenalabs/podploy/internal/store"
@@ -24,6 +25,7 @@ type Worker struct {
 	Cfg      config.Config
 	Podman   podman.Client
 	Key      []byte
+	Git      *gitauth.Service
 	Queue    chan int64
 	Notify   func(string)
 	OnEvent  func(string, any)
@@ -32,7 +34,7 @@ type Worker struct {
 }
 
 func NewWorker(db *store.DB, cfg config.Config, pc podman.Client, key []byte) *Worker {
-	return &Worker{DB: db, Cfg: cfg, Podman: pc, Key: key, Queue: make(chan int64, cfg.WorkerQueueSize), enqueued: make(map[int64]bool)}
+	return &Worker{DB: db, Cfg: cfg, Podman: pc, Key: key, Git: gitauth.New(db, key), Queue: make(chan int64, cfg.WorkerQueueSize), enqueued: make(map[int64]bool)}
 }
 func (w *Worker) Start(ctx context.Context) {
 	go func() {
@@ -136,11 +138,12 @@ func (w *Worker) run(parent context.Context, deploymentID int64) {
 	domain := strVal(r["domain"])
 	previousImage := strVal(r["current_image"])
 	cloneURL := strVal(r["clone_url"])
-	provider := strVal(r["provider"])
-	username := strVal(r["username"])
-	token, err := security.Decrypt(w.Key, strVal(r["token_enc"]))
+	if w.Git == nil {
+		w.Git = gitauth.New(w.DB, w.Key)
+	}
+	username, token, err := w.Git.RepoCredentials(ctx, intVal(r["repo_id"]))
 	if err != nil {
-		w.finish(deploymentID, "failed", "cannot decrypt repository credential: "+err.Error())
+		w.finish(deploymentID, "failed", "repository credentials: "+err.Error())
 		return
 	}
 	if branch == "" || !validBranch(branch) {
@@ -167,13 +170,6 @@ func (w *Worker) run(parent context.Context, deploymentID int64) {
 	log("==> Cloning repository " + cloneURL + " [branch " + branch + "]")
 	cmd := exec.CommandContext(ctx, w.Cfg.GitBinary, "clone", "--depth", "1", "--single-branch", "--branch", branch, cloneURL, cloneDir)
 	if token != "" {
-		if username == "" {
-			if provider == "github" {
-				username = "x-access-token"
-			} else {
-				username = "git"
-			}
-		}
 		auth := base64.StdEncoding.EncodeToString([]byte(username + ":" + token))
 		cmd.Env = append(os.Environ(), "GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=http.extraheader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+auth, "GIT_CONFIG_KEY_1=http.followRedirects", "GIT_CONFIG_VALUE_1=false", "GIT_TERMINAL_PROMPT=0")
 	} else {

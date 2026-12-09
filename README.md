@@ -89,7 +89,7 @@ Open the dashboard by using the configured route or, for local testing, `http://
 
 ## GitHub and Gitea CI/CD
 
-1. Add a Git source in **Git sources**. The clone URL must be HTTP(S), without embedded credentials. Use a token for private repositories; access tokens are only accepted with HTTPS URLs.
+1. In **Git sources**, click **Connect GitHub** (creates and installs a private GitHub App) or **Connect Gitea** (OAuth2), then import a repository. See [docs/git-and-webhooks.md](docs/git-and-webhooks.md). A manual HTTPS clone URL + access token is still available as a fallback.
 2. Set a strong webhook secret.
 3. Create an application. Set branch, Dockerfile path, container port, host port, optional health path/domain, and environment variables.
 4. Configure the webhook URL shown in the dashboard. GitHub/Gitea push events are checked against an HMAC-SHA256 signature before jobs are queued.
