@@ -323,8 +323,30 @@ func Migrate(d *DB) error {
 		{"memory_limit", `ALTER TABLE apps ADD COLUMN memory_limit TEXT NOT NULL DEFAULT ''`},
 		{"cpu_limit", `ALTER TABLE apps ADD COLUMN cpu_limit TEXT NOT NULL DEFAULT ''`},
 		{"command", `ALTER TABLE apps ADD COLUMN command TEXT NOT NULL DEFAULT ''`},
+		{"build_type", `ALTER TABLE apps ADD COLUMN build_type TEXT NOT NULL DEFAULT 'dockerfile'`},
+		{"watch_paths", `ALTER TABLE apps ADD COLUMN watch_paths TEXT NOT NULL DEFAULT ''`},
+		{"keep_images", `ALTER TABLE apps ADD COLUMN keep_images INTEGER NOT NULL DEFAULT 5`},
+		{"deploy_hook_enc", `ALTER TABLE apps ADD COLUMN deploy_hook_enc TEXT NOT NULL DEFAULT ''`},
 	}); err != nil {
 		return err
+	}
+	if err := addMissingColumns(d, "deployments", [][2]string{
+		{"branch", `ALTER TABLE deployments ADD COLUMN branch TEXT NOT NULL DEFAULT ''`},
+		{"commit_message", `ALTER TABLE deployments ADD COLUMN commit_message TEXT NOT NULL DEFAULT ''`},
+		{"commit_author", `ALTER TABLE deployments ADD COLUMN commit_author TEXT NOT NULL DEFAULT ''`},
+		{"requested_commit", `ALTER TABLE deployments ADD COLUMN requested_commit TEXT NOT NULL DEFAULT ''`},
+		{"stage", `ALTER TABLE deployments ADD COLUMN stage TEXT NOT NULL DEFAULT ''`},
+	}); err != nil {
+		return err
+	}
+	for _, q := range []string{
+		`CREATE TABLE IF NOT EXISTS webhook_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id INTEGER NOT NULL DEFAULT 0, app_id INTEGER NOT NULL DEFAULT 0, provider TEXT NOT NULL DEFAULT '', event TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_repo ON webhook_deliveries(repo_id, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_deployments_status ON deployments(status)`,
+	} {
+		if _, err := d.Exec(q); err != nil {
+			return err
+		}
 	}
 	return nil
 }

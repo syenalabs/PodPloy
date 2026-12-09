@@ -521,12 +521,8 @@ func (s *Server) repositoryTest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 502, e.Error())
 		return
 	}
-	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	if token != "" {
-		env = append(env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraheader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+basic(u, token))
-	}
-	cmd := exec.CommandContext(ctx, "git", "ls-remote", "--heads", str(rows[0]["clone_url"]))
-	cmd.Env = env
+	cmd := exec.CommandContext(ctx, s.gitBinary(), "ls-remote", "--heads", str(rows[0]["clone_url"]))
+	cmd.Env = gitCommandEnv(u, token)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		writeJSON(w, 502, map[string]any{"ok": false, "error": err.Error(), "output": string(out)})
@@ -535,7 +531,7 @@ func (s *Server) repositoryTest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "branches": strings.Split(strings.TrimSpace(string(out)), "\n")})
 }
 
-const appListColumns = `a.id,a.name,a.slug,a.source_type,a.image,a.repo_id,COALESCE(r.name,'') AS repository,a.branch,a.dockerfile,a.build_context,a.container_port,a.host_port,a.publish_address,a.extra_ports,a.network_mode,a.network_name,a.volumes,a.restart_policy,a.memory_limit,a.cpu_limit,a.command,a.health_path,a.domain,a.auto_deploy,a.require_approval,a.current_image,a.status,a.created_at,a.updated_at`
+const appListColumns = `a.id,a.name,a.slug,a.source_type,a.image,a.repo_id,COALESCE(r.name,'') AS repository,a.branch,a.dockerfile,a.build_context,a.container_port,a.host_port,a.publish_address,a.extra_ports,a.network_mode,a.network_name,a.volumes,a.restart_policy,a.memory_limit,a.cpu_limit,a.command,a.health_path,a.domain,a.auto_deploy,a.require_approval,a.current_image,a.status,a.build_type,a.watch_paths,a.keep_images,a.created_at,a.updated_at,CASE WHEN a.deploy_hook_enc!='' THEN 1 ELSE 0 END AS has_deploy_hook,(SELECT d.status FROM deployments d WHERE d.app_id=a.id ORDER BY d.id DESC LIMIT 1) AS last_status,(SELECT d.created_at FROM deployments d WHERE d.app_id=a.id ORDER BY d.id DESC LIMIT 1) AS last_deployed_at,(SELECT d.commit_sha FROM deployments d WHERE d.app_id=a.id AND d.status='success' ORDER BY d.id DESC LIMIT 1) AS running_commit,(SELECT d.commit_message FROM deployments d WHERE d.app_id=a.id AND d.status='success' ORDER BY d.id DESC LIMIT 1) AS running_message`
 
 func (s *Server) apps(w http.ResponseWriter, r *http.Request) {
 	rows, e := s.DB.Query(`SELECT ` + appListColumns + ` FROM apps a LEFT JOIN repositories r ON r.id=a.repo_id ORDER BY a.id DESC`)
@@ -565,8 +561,25 @@ func (s *Server) appGet(w http.ResponseWriter, r *http.Request) {
 	// The dashboard is single-administrator; values are returned so they can be edited.
 	app["env"] = spec.Env
 	app["build_args"] = spec.BuildArgs
-	deps, _ := s.DB.Query(`SELECT id,status,commit_sha,image_tag,previous_image,trigger_source,created_at,finished_at FROM deployments WHERE app_id=? ORDER BY id DESC LIMIT 20`, id)
-	writeJSON(w, 200, map[string]any{"app": app, "deployments": deps})
+	deps, _ := s.DB.Query(`SELECT d.id,d.status,d.stage,d.branch,d.commit_sha,d.commit_message,d.commit_author,d.image_tag,d.previous_image,d.trigger_source,d.requested_by,d.scheduled_at,d.created_at,d.started_at,d.finished_at FROM deployments d WHERE d.app_id=? ORDER BY d.id DESC LIMIT 50`, id)
+	out := map[string]any{"app": app, "deployments": deps, "deploy_hook": s.appDeployHookPath(id), "webhook": nil}
+	if repoID := iv(app["repo_id"]); repoID > 0 {
+		repo, _ := s.DB.Query(`SELECT id,provider,auth_type,full_name,clone_url,CASE WHEN webhook_secret_enc!='' THEN 1 ELSE 0 END AS has_secret FROM repositories WHERE id=?`, repoID)
+		if len(repo) > 0 {
+			hook := map[string]any{"provider": repo[0]["provider"], "auth_type": repo[0]["auth_type"], "full_name": repo[0]["full_name"], "clone_url": repo[0]["clone_url"], "has_secret": repo[0]["has_secret"]}
+			if str(repo[0]["auth_type"]) == "github_app" {
+				hook["mode"] = "github_app"
+			} else {
+				hook["mode"] = "repository"
+				hook["path"] = fmt.Sprintf("/webhooks/%s/%d", str(repo[0]["provider"]), repoID)
+			}
+			out["webhook"] = hook
+		}
+		out["deliveries"], _ = s.DB.Query(`SELECT id,provider,event,branch,commit_sha,outcome,detail,created_at FROM webhook_deliveries WHERE repo_id=? OR app_id=? ORDER BY id DESC LIMIT 25`, repoID, id)
+	} else {
+		out["deliveries"], _ = s.DB.Query(`SELECT id,provider,event,branch,commit_sha,outcome,detail,created_at FROM webhook_deliveries WHERE app_id=? ORDER BY id DESC LIMIT 25`, id)
+	}
+	writeJSON(w, 200, out)
 }
 
 // appInput is the body of POST /api/apps and PUT /api/apps/{id}.
@@ -595,6 +608,9 @@ type appInput struct {
 	AutoDeploy      bool              `json:"auto_deploy"`
 	RequireApproval bool              `json:"require_approval"`
 	Env             map[string]string `json:"env"`
+	BuildType       string            `json:"build_type"`
+	WatchPaths      []string          `json:"watch_paths"`
+	KeepImages      int               `json:"keep_images"`
 }
 
 // appRecord validates input and returns the column values to store.
@@ -606,7 +622,10 @@ func (s *Server) appRecord(in appInput, selfID int64) (deploy.AppSpec, map[strin
 		ContainerPort: in.ContainerPort, HostPort: in.HostPort, PublishAddress: in.PublishAddress, ExtraPorts: in.Ports,
 		NetworkMode: in.NetworkMode, NetworkName: strings.TrimSpace(in.NetworkName), Volumes: in.Volumes, RestartPolicy: in.RestartPolicy,
 		MemoryLimit: in.MemoryLimit, CPULimit: in.CPULimit, Command: in.Command, HealthPath: strings.TrimSpace(in.HealthPath),
-		Domain: strings.TrimSpace(in.Domain), Env: in.Env,
+		Domain: strings.TrimSpace(in.Domain), Env: in.Env, BuildType: in.BuildType, WatchPaths: in.WatchPaths, KeepImages: in.KeepImages,
+	}
+	if spec.WatchPaths == nil {
+		spec.WatchPaths = []string{}
 	}
 	if spec.Env == nil {
 		spec.Env = map[string]string{}
@@ -677,11 +696,12 @@ func (s *Server) appRecord(in appInput, selfID int64) (deploy.AppSpec, map[strin
 		"volumes": strings.Join(spec.Volumes, "\n"), "restart_policy": spec.RestartPolicy, "memory_limit": spec.MemoryLimit,
 		"cpu_limit": spec.CPULimit, "command": spec.Command, "health_path": spec.HealthPath, "domain": spec.Domain,
 		"auto_deploy": boolInt(in.AutoDeploy), "require_approval": boolInt(in.RequireApproval), "env_enc": envEnc,
+		"build_type": spec.BuildType, "watch_paths": strings.Join(spec.WatchPaths, "\n"), "keep_images": spec.KeepImages,
 	}, 0, nil
 }
 
 // appFieldOrder fixes the column order for INSERT and UPDATE statements.
-var appFieldOrder = []string{"name", "source_type", "image", "repo_id", "branch", "dockerfile", "build_context", "build_args_enc", "container_port", "host_port", "publish_address", "extra_ports", "network_mode", "network_name", "volumes", "restart_policy", "memory_limit", "cpu_limit", "command", "health_path", "domain", "auto_deploy", "require_approval", "env_enc"}
+var appFieldOrder = []string{"name", "source_type", "image", "repo_id", "branch", "dockerfile", "build_context", "build_args_enc", "container_port", "host_port", "publish_address", "extra_ports", "network_mode", "network_name", "volumes", "restart_policy", "memory_limit", "cpu_limit", "command", "health_path", "domain", "auto_deploy", "require_approval", "env_enc", "build_type", "watch_paths", "keep_images"}
 
 func boolInt(b bool) int {
 	if b {
@@ -717,6 +737,9 @@ func (s *Server) appCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, _ := s.session(r)
 	s.auditEvent(sess.Username, "app.create", fmt.Sprint(res), "application configured ("+spec.SourceType+")")
+	if spec.Domain != "" {
+		s.syncEdge(r.Context())
+	}
 	writeJSON(w, 201, map[string]any{"id": res, "slug": slug})
 }
 
@@ -728,7 +751,7 @@ func (s *Server) appUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid app ID")
 		return
 	}
-	existing, err := s.DB.Query(`SELECT slug FROM apps WHERE id=?`, id)
+	existing, err := s.DB.Query(`SELECT slug,domain,host_port FROM apps WHERE id=?`, id)
 	if err != nil || len(existing) == 0 {
 		writeError(w, 404, "app not found")
 		return
@@ -737,7 +760,7 @@ func (s *Server) appUpdate(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	_, rec, code, err := s.appRecord(in, id)
+	spec, rec, code, err := s.appRecord(in, id)
 	if err != nil {
 		writeError(w, code, err.Error())
 		return
@@ -760,6 +783,9 @@ func (s *Server) appUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, _ := s.session(r)
 	s.auditEvent(sess.Username, "app.update", fmt.Sprint(id), "settings changed")
+	if spec.Domain != str(existing[0]["domain"]) || (spec.Domain != "" && int64(spec.HostPort) != iv(existing[0]["host_port"])) {
+		s.syncEdge(r.Context())
+	}
 	writeJSON(w, 200, map[string]any{"ok": true, "id": id, "slug": str(existing[0]["slug"])})
 }
 
@@ -790,27 +816,16 @@ func (s *Server) appDeploy(w http.ResponseWriter, r *http.Request) {
 		Source string `json:"source"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in)
-	if in.Source == "" {
+	if in.Source == "" || len(in.Source) > 40 {
 		in.Source = "manual"
 	}
 	sess, _ := s.session(r)
-	depID, needsApproval, e := s.queueDeployment(id, in.Source, sess.Username)
+	depID, status, e := s.startDeployment(id, deployMeta{Source: in.Source, Actor: sess.Username})
 	if e != nil {
 		writeError(w, 400, e.Error())
 		return
 	}
-	if !needsApproval {
-		if e = s.Worker.Enqueue(depID); e != nil {
-			_, _ = s.DB.Exec(`UPDATE deployments SET status='failed',log_text=? WHERE id=?`, e.Error(), depID)
-			writeError(w, 503, e.Error())
-			return
-		}
-	}
 	s.auditEvent(sess.Username, "deployment.request", fmt.Sprint(depID), in.Source)
-	status := "queued"
-	if needsApproval {
-		status = "waiting_approval"
-	}
 	writeJSON(w, 202, map[string]any{"id": depID, "status": status})
 }
 func (s *Server) appSchedule(w http.ResponseWriter, r *http.Request) {
@@ -843,39 +858,6 @@ func (s *Server) appSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditEvent(sess.Username, "deployment.schedule", fmt.Sprint(id), runAt.UTC().Format(time.RFC3339))
 	writeJSON(w, 202, map[string]any{"id": id, "status": "scheduled", "scheduled_at": runAt.UTC().Format(time.RFC3339)})
-}
-func (s *Server) cancelScheduledDeployment(w http.ResponseWriter, r *http.Request) {
-	id := pathID(r.PathValue("id"))
-	if id == 0 {
-		writeError(w, 400, "invalid deployment ID")
-		return
-	}
-	changed, err := s.DB.Exec(`UPDATE deployments SET status='canceled',finished_at=? WHERE id=? AND status='scheduled'`, now(), id)
-	if err != nil {
-		writeError(w, 500, err.Error())
-		return
-	}
-	if changed == 0 {
-		writeError(w, 409, "deployment is not scheduled or was already processed")
-		return
-	}
-	sess, _ := s.session(r)
-	s.auditEvent(sess.Username, "deployment.cancel", fmt.Sprint(id), "scheduled deployment canceled")
-	writeJSON(w, 200, map[string]any{"ok": true, "status": "canceled"})
-}
-
-func (s *Server) queueDeployment(appID int64, source, actor string) (int64, bool, error) {
-	rows, e := s.DB.Query(`SELECT require_approval FROM apps WHERE id=?`, appID)
-	if e != nil || len(rows) == 0 {
-		return 0, false, fmt.Errorf("app not found")
-	}
-	approval := iv(rows[0]["require_approval"]) == 1
-	status := "queued"
-	if approval {
-		status = "waiting_approval"
-	}
-	id, e := s.DB.Exec(`INSERT INTO deployments(app_id,status,trigger_source,requested_by,created_at) VALUES(?,?,?,?,?)`, appID, status, source, actor, now())
-	return id, approval, e
 }
 func (s *Server) appAction(w http.ResponseWriter, r *http.Request) {
 	id := pathID(r.PathValue("id"))
@@ -924,19 +906,28 @@ func (s *Server) appRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var target string
+	var src map[string]any
 	if in.DeploymentID > 0 {
-		rr, _ := s.DB.Query(`SELECT image_tag FROM deployments WHERE id=? AND app_id=? AND status='success'`, in.DeploymentID, id)
+		rr, _ := s.DB.Query(`SELECT image_tag,commit_sha,commit_message,commit_author,branch FROM deployments WHERE id=? AND app_id=? AND status='success'`, in.DeploymentID, id)
 		if len(rr) > 0 {
-			target = str(rr[0]["image_tag"])
+			target, src = str(rr[0]["image_tag"]), rr[0]
 		}
 	} else {
-		rr, _ := s.DB.Query(`SELECT image_tag FROM deployments WHERE app_id=? AND status='success' AND image_tag!=? ORDER BY id DESC LIMIT 1`, id, str(rows[0]["current_image"]))
+		rr, _ := s.DB.Query(`SELECT image_tag,commit_sha,commit_message,commit_author,branch FROM deployments WHERE app_id=? AND status='success' AND image_tag!=? ORDER BY id DESC LIMIT 1`, id, str(rows[0]["current_image"]))
 		if len(rr) > 0 {
-			target = str(rr[0]["image_tag"])
+			target, src = str(rr[0]["image_tag"]), rr[0]
 		}
 	}
 	if target == "" {
 		writeError(w, 409, "no previous successful deployment available")
+		return
+	}
+	if target == str(rows[0]["current_image"]) {
+		writeError(w, 409, "that release is already running")
+		return
+	}
+	if out, err := s.Podman.Must(r.Context(), "image", "exists", target); err != nil {
+		writeError(w, 409, "the image for that release was removed from this host ("+strings.TrimSpace(out)+"); redeploy its commit instead")
 		return
 	}
 	if e = s.Worker.ApplyImage(r.Context(), id, target); e != nil {
@@ -945,7 +936,10 @@ func (s *Server) appRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	old := str(rows[0]["current_image"])
 	_, _ = s.DB.Exec(`UPDATE apps SET current_image=?,status='running',updated_at=? WHERE id=?`, target, now(), id)
-	_, _ = s.DB.Exec(`INSERT INTO deployments(app_id,status,image_tag,previous_image,trigger_source,requested_by,created_at,finished_at,log_text) VALUES(?,'success',?,?,'rollback',?,?,?,?)`, id, target, old, "dashboard", now(), now(), "Rollback to "+target)
+	sess, _ := s.session(r)
+	depID, _ := s.DB.Exec(`INSERT INTO deployments(app_id,status,stage,image_tag,previous_image,trigger_source,requested_by,branch,commit_sha,commit_message,commit_author,created_at,started_at,finished_at,log_text) VALUES(?,'success','done',?,?,'rollback',?,?,?,?,?,?,?,?,?)`, id, target, old, sess.Username, str(src["branch"]), str(src["commit_sha"]), str(src["commit_message"]), str(src["commit_author"]), now(), now(), now(), "==> Rolled back from "+old+" to "+target+"\n")
+	s.auditEvent(sess.Username, "app.rollback", fmt.Sprint(id), "rolled back to "+target)
+	s.publishEvent("deployment.status", map[string]any{"deployment_id": depID, "status": "success", "app_id": id})
 	writeJSON(w, 200, map[string]any{"ok": true, "image": target})
 }
 func (s *Server) appDelete(w http.ResponseWriter, r *http.Request) {
@@ -977,17 +971,10 @@ func (s *Server) appDelete(w http.ResponseWriter, r *http.Request) {
 	_ = os.Remove(appDataDir)
 	sess, _ := s.session(r)
 	s.auditEvent(sess.Username, "app.delete", fmt.Sprint(id), "application removed; data volumes retained")
+	s.syncEdge(r.Context())
 	writeJSON(w, 200, map[string]any{"ok": true, "volumes_retained": true})
 }
 
-func (s *Server) deployments(w http.ResponseWriter, r *http.Request) {
-	rows, e := s.DB.Query(`SELECT d.id,d.app_id,a.name AS app,d.status,d.commit_sha,d.image_tag,d.previous_image,d.trigger_source,d.requested_by,d.scheduled_at,d.created_at,d.started_at,d.finished_at,d.log_text FROM deployments d JOIN apps a ON a.id=d.app_id ORDER BY d.id DESC LIMIT 200`)
-	if e != nil {
-		writeError(w, 500, e.Error())
-		return
-	}
-	writeJSON(w, 200, rows)
-}
 func (s *Server) approveDeployment(w http.ResponseWriter, r *http.Request) {
 	id := pathID(r.PathValue("id"))
 	rows, e := s.DB.Query(`SELECT status FROM deployments WHERE id=?`, id)
@@ -1339,7 +1326,16 @@ func validHTTPRepo(v string) bool {
 	u, e := url.Parse(v)
 	return e == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil && u.Fragment == "" && u.RawQuery == ""
 }
-func basic(u, p string) string  { return base64Std(u + ":" + p) }
+func basic(u, p string) string { return base64Std(u + ":" + p) }
+
+// gitCommandEnv carries Git credentials in an HTTP header, never the URL.
+func gitCommandEnv(u, token string) []string {
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if token != "" {
+		env = append(env, "GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=http.extraheader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+basic(u, token), "GIT_CONFIG_KEY_1=http.followRedirects", "GIT_CONFIG_VALUE_1=false")
+	}
+	return env
+}
 func base64Std(v string) string { return base64.StdEncoding.EncodeToString([]byte(v)) }
 func validRegistry(v string) bool {
 	return v != "" && len(v) < 256 && !strings.ContainsAny(v, " /\n\r\x00") && !strings.Contains(v, "://")

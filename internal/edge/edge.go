@@ -50,26 +50,11 @@ func (m Manager) Apply(ctx context.Context, adminDomain, tunnelToken string, rou
 			return fmt.Errorf("invalid route: %s", r.Domain)
 		}
 	}
-	edgeDir := filepath.Join(m.Cfg.DataDir, "edge")
-	if err := os.MkdirAll(edgeDir, 0700); err != nil {
+	caddyPath, err := m.writeCaddyfile(adminDomain, routes)
+	if err != nil {
 		return err
 	}
-	caddyPath := filepath.Join(edgeDir, "Caddyfile")
-	var b strings.Builder
-	b.WriteString("127.0.0.1:8080 {\n  encode zstd gzip\n  @health path /_podploy/health\n  respond @health \"ok\" 200\n")
-	if adminDomain != "" {
-		fmt.Fprintf(&b, "  @podploy host %s\n  handle @podploy {\n    reverse_proxy 127.0.0.1:%s\n  }\n", adminDomain, portForAdmin(m.Cfg.ListenAddr))
-	}
-	for i, r := range routes {
-		if r.Domain == "" {
-			continue
-		}
-		fmt.Fprintf(&b, "  @app%d host %s\n  handle @app%d {\n    reverse_proxy 127.0.0.1:%d\n  }\n", i, r.Domain, i, r.Port)
-	}
-	b.WriteString("  respond \"No route configured\" 404\n}\n")
-	if err := os.WriteFile(caddyPath, []byte(b.String()), 0600); err != nil {
-		return err
-	}
+	edgeDir := filepath.Dir(caddyPath)
 	quadletDir := filepath.Join(userHome(), ".config", "containers", "systemd")
 	if err := os.MkdirAll(quadletDir, 0700); err != nil {
 		return err
@@ -101,6 +86,66 @@ func (m Manager) Apply(ctx context.Context, adminDomain, tunnelToken string, rou
 	}
 	return nil
 }
+
+// CaddyfileText renders the Caddy configuration for the dashboard hostname
+// and application routes.
+func (m Manager) CaddyfileText(adminDomain string, routes []Route) string {
+	var b strings.Builder
+	b.WriteString("127.0.0.1:8080 {\n  encode zstd gzip\n  @health path /_podploy/health\n  respond @health \"ok\" 200\n")
+	if adminDomain != "" {
+		fmt.Fprintf(&b, "  @podploy host %s\n  handle @podploy {\n    reverse_proxy 127.0.0.1:%s {\n      flush_interval -1\n    }\n  }\n", adminDomain, portForAdmin(m.Cfg.ListenAddr))
+	}
+	for i, r := range routes {
+		if r.Domain == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "  @app%d host %s\n  handle @app%d {\n    reverse_proxy 127.0.0.1:%d\n  }\n", i, r.Domain, i, r.Port)
+	}
+	b.WriteString("  respond \"No route configured\" 404\n}\n")
+	return b.String()
+}
+
+func (m Manager) writeCaddyfile(adminDomain string, routes []Route) (string, error) {
+	if !ValidDomain(adminDomain) {
+		return "", fmt.Errorf("invalid dashboard hostname")
+	}
+	for _, r := range routes {
+		if !ValidDomain(r.Domain) || r.Port < 1 || r.Port > 65535 {
+			return "", fmt.Errorf("invalid route: %s", r.Domain)
+		}
+	}
+	edgeDir := filepath.Join(m.Cfg.DataDir, "edge")
+	if err := os.MkdirAll(edgeDir, 0700); err != nil {
+		return "", err
+	}
+	caddyPath := filepath.Join(edgeDir, "Caddyfile")
+	// Write in place (not rename) so the file bind-mounted into the running
+	// Caddy container sees the new content.
+	return caddyPath, os.WriteFile(caddyPath, []byte(m.CaddyfileText(adminDomain, routes)), 0600)
+}
+
+// Configured reports whether the Caddy edge has been set up.
+func (m Manager) Configured() bool {
+	_, err := os.Stat(filepath.Join(userHome(), ".config", "containers", "systemd", "podploy-caddy.container"))
+	return err == nil
+}
+
+// SyncRoutes rewrites the Caddyfile and reloads Caddy in place (no dropped
+// connections), restarting the unit only if the reload fails. It does nothing
+// when the edge has not been set up.
+func (m Manager) SyncRoutes(ctx context.Context, adminDomain string, routes []Route) error {
+	if !m.Configured() {
+		return nil
+	}
+	if _, err := m.writeCaddyfile(adminDomain, routes); err != nil {
+		return err
+	}
+	if _, err := m.Podman.Must(ctx, "exec", "podploy-caddy", "caddy", "reload", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"); err == nil {
+		return nil
+	}
+	return m.startUnit(ctx, "podploy-caddy.service")
+}
+
 func (m Manager) startUnit(ctx context.Context, unit string) error {
 	if out, err := exec.CommandContext(ctx, m.Cfg.SystemctlBinary, "--user", "restart", unit).CombinedOutput(); err != nil {
 		return fmt.Errorf("start %s: %w: %s", unit, err, strings.TrimSpace(string(out)))

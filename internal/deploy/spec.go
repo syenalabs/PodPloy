@@ -56,11 +56,25 @@ type AppSpec struct {
 	Domain         string
 	Env            map[string]string
 	CurrentImage   string
+	// BuildType is "dockerfile" (default) or "static" (serve the build
+	// context folder with Caddy, no Dockerfile needed).
+	BuildType string
+	// WatchPaths limits push-triggered deploys to pushes that change files
+	// under one of these repository paths (empty means every push).
+	WatchPaths []string
+	// KeepImages is how many release images to keep for rollback.
+	KeepImages int
 }
+
+// Build types for Git applications.
+const (
+	BuildDockerfile = "dockerfile"
+	BuildStatic     = "static"
+)
 
 // AppColumns is the column list LoadSpec reads; kept in one place so the
 // worker, rollback and settings API agree on what an app is.
-const AppColumns = `id,name,slug,source_type,repo_id,branch,dockerfile,build_context,build_args_enc,image,container_port,host_port,publish_address,extra_ports,network_mode,network_name,volumes,restart_policy,memory_limit,cpu_limit,command,health_path,domain,env_enc,current_image`
+const AppColumns = `id,name,slug,source_type,repo_id,branch,dockerfile,build_context,build_args_enc,image,container_port,host_port,publish_address,extra_ports,network_mode,network_name,volumes,restart_policy,memory_limit,cpu_limit,command,health_path,domain,env_enc,current_image,build_type,watch_paths,keep_images`
 
 // LoadSpec reads an app and decrypts its environment and build arguments.
 func LoadSpec(db *store.DB, key []byte, id int64) (AppSpec, error) {
@@ -80,6 +94,7 @@ func LoadSpec(db *store.DB, key []byte, id int64) (AppSpec, error) {
 		NetworkName: strVal(r["network_name"]), Volumes: SplitLines(strVal(r["volumes"])), RestartPolicy: strVal(r["restart_policy"]),
 		MemoryLimit: strVal(r["memory_limit"]), CPULimit: strVal(r["cpu_limit"]), Command: strVal(r["command"]),
 		HealthPath: strVal(r["health_path"]), Domain: strVal(r["domain"]), CurrentImage: strVal(r["current_image"]),
+		BuildType: strVal(r["build_type"]), WatchPaths: SplitLines(strVal(r["watch_paths"])), KeepImages: int(intVal(r["keep_images"])),
 	}
 	if s.SourceType == "" {
 		s.SourceType = SourceGit
@@ -172,8 +187,21 @@ func (s *AppSpec) Normalize() error {
 		if !validBranch(s.Branch) {
 			return fmt.Errorf("invalid branch name")
 		}
+		if s.BuildType == "" {
+			s.BuildType = BuildDockerfile
+		}
+		if s.BuildType != BuildDockerfile && s.BuildType != BuildStatic {
+			return fmt.Errorf("build type must be dockerfile or static")
+		}
 		if s.Dockerfile == "" {
 			s.Dockerfile = "Dockerfile"
+		}
+		for i, p := range s.WatchPaths {
+			p = strings.Trim(strings.TrimSpace(p), "/")
+			if p == "" || !insideRepo(p) || strings.ContainsAny(p, "*?[") {
+				return fmt.Errorf("watch path %q must be a folder or file inside the repository, such as services/api", s.WatchPaths[i])
+			}
+			s.WatchPaths[i] = p
 		}
 		if s.BuildContext == "" {
 			s.BuildContext = "."
@@ -195,6 +223,7 @@ func (s *AppSpec) Normalize() error {
 			return fmt.Errorf("image must be a reference like nginx:1.27 or ghcr.io/org/app:latest")
 		}
 		s.RepoID, s.Branch, s.Dockerfile, s.BuildContext, s.BuildArgs = 0, "", "", "", map[string]string{}
+		s.BuildType, s.WatchPaths = "", []string{}
 	default:
 		return fmt.Errorf("source must be git or image")
 	}
@@ -254,6 +283,12 @@ func (s *AppSpec) Normalize() error {
 			return err
 		}
 		s.Volumes[i] = norm
+	}
+	if s.KeepImages == 0 {
+		s.KeepImages = 5
+	}
+	if s.KeepImages < 1 || s.KeepImages > 50 {
+		return fmt.Errorf("keep images must be between 1 and 50")
 	}
 	if s.RestartPolicy == "" {
 		s.RestartPolicy = "always"
@@ -390,4 +425,29 @@ func (s AppSpec) BuildArgFlags() []string {
 		out = append(out, "--build-arg", k+"="+s.BuildArgs[k])
 	}
 	return out
+}
+
+// MatchesPaths reports whether a push that changed files should deploy this
+// app. With no watch paths every push matches; a push whose file list is
+// unknown (empty) also matches, so nothing is skipped by accident.
+func (s AppSpec) MatchesPaths(changed []string) bool {
+	if len(s.WatchPaths) == 0 || len(changed) == 0 {
+		return true
+	}
+	for _, f := range changed {
+		f = strings.TrimPrefix(f, "/")
+		for _, w := range s.WatchPaths {
+			if f == w || strings.HasPrefix(f, w+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// StaticDockerfile is the generated Dockerfile for the static build type: the
+// build context is copied into a Caddy image that serves it on port.
+func StaticDockerfile(baseImage string, port int) string {
+	caddyfile := fmt.Sprintf(":%d {\\n\\troot * /srv\\n\\tencode zstd gzip\\n\\ttry_files {path} {path}/ /index.html\\n\\tfile_server\\n}\\n", port)
+	return fmt.Sprintf("FROM %s\nCOPY . /srv\nRUN printf '%s' > /etc/caddy/Caddyfile\nEXPOSE %d\nCMD [\"caddy\", \"run\", \"--config\", \"/etc/caddy/Caddyfile\", \"--adapter\", \"caddyfile\"]\n", baseImage, caddyfile, port)
 }

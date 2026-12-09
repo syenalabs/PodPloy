@@ -1,9 +1,11 @@
 package deploy
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -30,10 +32,16 @@ type Worker struct {
 	OnEvent  func(string, any)
 	queueMu  sync.Mutex
 	enqueued map[int64]bool
+	// SettleDelay is how long a fresh release must stay active before it
+	// counts as started (default 5s).
+	SettleDelay  time.Duration
+	runMu        sync.Mutex
+	running      map[int64]context.CancelFunc
+	userCanceled map[int64]bool
 }
 
 func NewWorker(db *store.DB, cfg config.Config, pc podman.Client, key []byte) *Worker {
-	return &Worker{DB: db, Cfg: cfg, Podman: pc, Key: key, Git: gitauth.New(db, key), Queue: make(chan int64, cfg.WorkerQueueSize), enqueued: make(map[int64]bool)}
+	return &Worker{DB: db, Cfg: cfg, Podman: pc, Key: key, Git: gitauth.New(db, key), Queue: make(chan int64, cfg.WorkerQueueSize), enqueued: make(map[int64]bool), running: map[int64]context.CancelFunc{}, userCanceled: map[int64]bool{}}
 }
 func (w *Worker) Start(ctx context.Context) {
 	go func() {
@@ -115,56 +123,169 @@ func (w *Worker) Enqueue(id int64) error {
 	}
 }
 
+// Cancel stops a deployment that is queued, scheduled, waiting for approval
+// or running. It reports whether anything was canceled.
+func (w *Worker) Cancel(id int64) bool {
+	changed, _ := w.DB.Exec(`UPDATE deployments SET status='canceled',finished_at=? WHERE id=? AND status IN ('queued','scheduled','waiting_approval')`, now(), id)
+	if changed > 0 {
+		w.appendLog(id, "==> Canceled before it started")
+		w.event("deployment.status", map[string]any{"deployment_id": id, "status": "canceled"})
+		return true
+	}
+	w.runMu.Lock()
+	cancel, ok := w.running[id]
+	if ok {
+		w.userCanceled[id] = true
+	}
+	w.runMu.Unlock()
+	if ok {
+		cancel()
+	}
+	return ok
+}
+
+func (w *Worker) event(kind string, data map[string]any) {
+	if w.OnEvent != nil {
+		w.OnEvent(kind, data)
+	}
+}
+
+func (w *Worker) setStage(id int64, stage string) {
+	_, _ = w.DB.Exec(`UPDATE deployments SET stage=? WHERE id=?`, stage, id)
+	w.event("deployment.stage", map[string]any{"deployment_id": id, "stage": stage})
+}
+
 func (w *Worker) run(parent context.Context, deploymentID int64) {
+	// Claim the job; it may have been canceled or superseded while queued.
+	claimed, err := w.DB.Exec(`UPDATE deployments SET status='running', started_at=?, stage='prepare' WHERE id=? AND status='queued'`, now(), deploymentID)
+	if err != nil || claimed == 0 {
+		return
+	}
 	ctx, cancel := context.WithTimeout(parent, time.Duration(w.Cfg.MaxBuildMinutes)*time.Minute)
 	defer cancel()
-	_, _ = w.DB.Exec(`UPDATE deployments SET status='running', started_at=? WHERE id=?`, now(), deploymentID)
-	rows, err := w.DB.Query(`SELECT app_id FROM deployments WHERE id=?`, deploymentID)
+	w.runMu.Lock()
+	w.running[deploymentID] = cancel
+	w.runMu.Unlock()
+	defer func() {
+		w.runMu.Lock()
+		delete(w.running, deploymentID)
+		delete(w.userCanceled, deploymentID)
+		w.runMu.Unlock()
+	}()
+	started := time.Now()
+	logger := newDeployLog(w, deploymentID)
+	defer logger.Close()
+	log := logger.Line
+	fail := func(msg string) {
+		logger.Close()
+		status := "failed"
+		w.runMu.Lock()
+		if w.userCanceled[deploymentID] {
+			status, msg = "canceled", "canceled by the administrator"
+		}
+		w.runMu.Unlock()
+		if status == "failed" && ctx.Err() == context.DeadlineExceeded {
+			msg += fmt.Sprintf(" (deployment exceeded the %d minute limit)", w.Cfg.MaxBuildMinutes)
+		}
+		w.finish(deploymentID, status, msg)
+	}
+	rows, err := w.DB.Query(`SELECT app_id,requested_commit FROM deployments WHERE id=?`, deploymentID)
 	if err != nil || len(rows) == 0 {
-		w.finish(deploymentID, "failed", "deployment not found: "+fmt.Sprint(err))
+		fail("deployment not found: " + fmt.Sprint(err))
 		return
 	}
 	spec, err := LoadSpec(w.DB, w.Key, intVal(rows[0]["app_id"]))
 	if err != nil {
-		w.finish(deploymentID, "failed", "load application settings: "+err.Error())
+		fail("load application settings: " + err.Error())
 		return
 	}
 	if err := spec.Normalize(); err != nil {
-		w.finish(deploymentID, "failed", "application settings: "+err.Error())
+		fail("application settings: " + err.Error())
 		return
 	}
-	log := func(s string) { w.appendLog(deploymentID, s) }
-	var image, commit string
+	requested := strVal(rows[0]["requested_commit"])
+	log(fmt.Sprintf("==> Deployment #%d of %s started at %s", deploymentID, spec.Name, started.UTC().Format(time.RFC3339)))
+	var image string
+	var commit commitInfo
 	if spec.SourceType == SourceImage {
-		image, commit, err = w.pullImage(ctx, spec, log)
+		w.setStage(deploymentID, "pull")
+		var id string
+		image, id, err = w.pullImage(ctx, spec, log)
+		commit = commitInfo{SHA: id}
 	} else {
-		image, commit, err = w.buildFromGit(ctx, spec, log)
+		image, commit, err = w.buildFromGit(ctx, deploymentID, spec, requested, log)
 	}
 	if err != nil {
-		w.finish(deploymentID, "failed", err.Error())
+		fail(err.Error())
 		return
 	}
-	if err := w.applyImage(ctx, spec, image, log); err != nil {
-		w.finish(deploymentID, "failed", err.Error())
+	_, _ = w.DB.Exec(`UPDATE deployments SET commit_sha=?,commit_message=?,commit_author=?,image_tag=? WHERE id=?`, commit.SHA, commit.Message, commit.Author, image, deploymentID)
+	w.setStage(deploymentID, "release")
+	if err := w.applyImageStaged(ctx, deploymentID, spec, image, log); err != nil {
+		fail(err.Error())
 		return
 	}
+	logger.Close()
+	duration := time.Since(started).Round(time.Second)
 	_, _ = w.DB.Exec(`UPDATE apps SET current_image=?, status='running', updated_at=? WHERE id=?`, image, now(), spec.ID)
-	_, _ = w.DB.Exec(`UPDATE deployments SET status='success', commit_sha=?, image_tag=?, previous_image=?, finished_at=? WHERE id=?`, commit, image, spec.CurrentImage, now(), deploymentID)
-	w.appendLog(deploymentID, "==> Deployment completed successfully")
-	if w.OnEvent != nil {
-		w.OnEvent("deployment.status", map[string]any{"deployment_id": deploymentID, "status": "success", "app": spec.Name})
+	_, _ = w.DB.Exec(`UPDATE deployments SET status='success', stage='done', previous_image=?, finished_at=? WHERE id=?`, spec.CurrentImage, now(), deploymentID)
+	w.appendLog(deploymentID, fmt.Sprintf("==> Deployment completed successfully in %s", duration))
+	w.event("deployment.status", map[string]any{"deployment_id": deploymentID, "status": "success", "app": spec.Name, "app_id": spec.ID})
+	if pruned := w.pruneImages(spec); len(pruned) > 0 {
+		w.appendLog(deploymentID, "==> Removed old release images: "+strings.Join(pruned, ", "))
 	}
 	if w.Notify != nil {
-		w.Notify(fmt.Sprintf("Podploy: %s deployed successfully (%s)", spec.Name, commit))
+		msg := fmt.Sprintf("✅ %s deployed successfully in %s", spec.Name, duration)
+		if commit.SHA != "" {
+			msg += "\nCommit: " + short(commit.SHA)
+			if commit.Message != "" {
+				msg += " " + commit.Message
+			}
+		}
+		if commit.Author != "" {
+			msg += "\nAuthor: " + commit.Author
+		}
+		msg += w.dashboardLink(spec.ID)
+		w.Notify(msg)
 	}
 }
 
-// buildFromGit clones the app's repository and builds its Dockerfile.
-// It returns the local image tag and the short commit it was built from.
-func (w *Worker) buildFromGit(ctx context.Context, spec AppSpec, log func(string)) (string, string, error) {
+func (w *Worker) dashboardLink(appID int64) string {
+	if w.Cfg.PublicURL == "" {
+		return ""
+	}
+	return fmt.Sprintf("\n%s/#app/%d", strings.TrimRight(w.Cfg.PublicURL, "/"), appID)
+}
+
+type commitInfo struct{ SHA, Message, Author string }
+
+func short(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
+// gitEnv returns the environment for git commands, carrying credentials in
+// an HTTP header rather than the URL or the command line.
+func gitEnv(username, token string) []string {
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if token != "" {
+		auth := base64.StdEncoding.EncodeToString([]byte(username + ":" + token))
+		env = append(env, "GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=http.extraheader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+auth, "GIT_CONFIG_KEY_1=http.followRedirects", "GIT_CONFIG_VALUE_1=false")
+	}
+	return env
+}
+
+var shaRe = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+
+// buildFromGit clones the app's repository (the branch tip, or a requested
+// commit) and builds it. It returns the local image tag and the commit.
+func (w *Worker) buildFromGit(ctx context.Context, deploymentID int64, spec AppSpec, requested string, log func(string)) (string, commitInfo, error) {
+	w.setStage(deploymentID, "clone")
 	repo, err := w.DB.Query(`SELECT clone_url FROM repositories WHERE id=?`, spec.RepoID)
 	if err != nil || len(repo) == 0 {
-		return "", "", fmt.Errorf("linked repository not found")
+		return "", commitInfo{}, fmt.Errorf("linked repository not found")
 	}
 	cloneURL := strVal(repo[0]["clone_url"])
 	if w.Git == nil {
@@ -172,64 +293,141 @@ func (w *Worker) buildFromGit(ctx context.Context, spec AppSpec, log func(string
 	}
 	username, token, err := w.Git.RepoCredentials(ctx, spec.RepoID)
 	if err != nil {
-		return "", "", fmt.Errorf("repository credentials: %w", err)
+		return "", commitInfo{}, fmt.Errorf("repository credentials: %w", err)
 	}
 	if !validRepoURL(cloneURL) {
-		return "", "", fmt.Errorf("repository URL must use HTTP or HTTPS; SSH and local paths are not enabled")
+		return "", commitInfo{}, fmt.Errorf("repository URL must use HTTP or HTTPS; SSH and local paths are not enabled")
 	}
 	workRoot := filepath.Join(w.Cfg.DataDir, "work")
 	if err := os.MkdirAll(workRoot, 0700); err != nil {
-		return "", "", fmt.Errorf("create work directory: %w", err)
+		return "", commitInfo{}, fmt.Errorf("create work directory: %w", err)
 	}
 	workDir, err := os.MkdirTemp(workRoot, spec.Slug+"-")
 	if err != nil {
-		return "", "", fmt.Errorf("create build workspace: %w", err)
+		return "", commitInfo{}, fmt.Errorf("create build workspace: %w", err)
 	}
 	defer os.RemoveAll(workDir)
 	cloneDir := filepath.Join(workDir, "src")
-	log("==> Cloning repository " + cloneURL + " [branch " + spec.Branch + "]")
-	cmd := exec.CommandContext(ctx, w.Cfg.GitBinary, "clone", "--depth", "1", "--single-branch", "--branch", spec.Branch, cloneURL, cloneDir)
-	if token != "" {
-		auth := base64.StdEncoding.EncodeToString([]byte(username + ":" + token))
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=http.extraheader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+auth, "GIT_CONFIG_KEY_1=http.followRedirects", "GIT_CONFIG_VALUE_1=false", "GIT_TERMINAL_PROMPT=0")
+	env := gitEnv(username, token)
+	git := func(dir string, args ...string) error {
+		cmd := exec.CommandContext(ctx, w.Cfg.GitBinary, args...)
+		cmd.Dir = dir
+		cmd.Env = env
+		return runStreaming(cmd, log)
+	}
+	if requested != "" {
+		if !shaRe.MatchString(requested) {
+			return "", commitInfo{}, fmt.Errorf("invalid commit %q", requested)
+		}
+		log("==> Fetching commit " + short(requested) + " from " + cloneURL)
+		if len(requested) == 40 {
+			if err := os.MkdirAll(cloneDir, 0700); err != nil {
+				return "", commitInfo{}, err
+			}
+			for _, args := range [][]string{{"init", "-q"}, {"remote", "add", "origin", cloneURL}, {"fetch", "--depth", "1", "origin", requested}, {"checkout", "-q", "--detach", "FETCH_HEAD"}} {
+				if err := git(cloneDir, args...); err != nil {
+					return "", commitInfo{}, fmt.Errorf("git %s failed: %w", args[0], err)
+				}
+			}
+		} else {
+			// An abbreviated SHA cannot be fetched directly; clone the branch
+			// history and check the commit out.
+			if err := git(workDir, "clone", "--single-branch", "--branch", spec.Branch, cloneURL, cloneDir); err != nil {
+				return "", commitInfo{}, fmt.Errorf("git clone failed: %w", err)
+			}
+			if err := git(cloneDir, "checkout", "-q", "--detach", requested); err != nil {
+				return "", commitInfo{}, fmt.Errorf("commit %s is not on branch %s: %w", requested, spec.Branch, err)
+			}
+		}
 	} else {
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		log("==> Cloning " + cloneURL + " (branch " + spec.Branch + ")")
+		if err := git(workDir, "clone", "--depth", "1", "--single-branch", "--branch", spec.Branch, cloneURL, cloneDir); err != nil {
+			return "", commitInfo{}, fmt.Errorf("git clone failed: %w", err)
+		}
 	}
-	out, err := cmd.CombinedOutput()
-	if len(out) > 0 {
-		log(strings.TrimSpace(string(out)))
+	commit := commitInfo{}
+	if out, err := exec.CommandContext(ctx, w.Cfg.GitBinary, "-C", cloneDir, "log", "-1", "--format=%H%x00%an%x00%s").Output(); err == nil {
+		parts := strings.SplitN(strings.TrimSpace(string(out)), "\x00", 3)
+		if len(parts) == 3 {
+			commit = commitInfo{SHA: parts[0], Author: parts[1], Message: parts[2]}
+			if len(commit.Message) > 300 {
+				commit.Message = commit.Message[:300]
+			}
+		}
 	}
-	if err != nil {
-		return "", "", fmt.Errorf("git clone failed: %w", err)
-	}
-	dockerfile, err := resolveInside(cloneDir, spec.Dockerfile)
-	if err != nil {
-		return "", "", fmt.Errorf("Dockerfile %s: %w", spec.Dockerfile, err)
+	tag := short(commit.SHA)
+	if tag == "" {
+		tag = fmt.Sprintf("build-%d", time.Now().Unix())
+	} else {
+		log(fmt.Sprintf("==> Commit %s by %s: %s", tag, commit.Author, commit.Message))
 	}
 	contextDir, err := resolveInside(cloneDir, spec.BuildContext)
 	if err != nil {
-		return "", "", fmt.Errorf("build context %s: %w", spec.BuildContext, err)
+		return "", commit, fmt.Errorf("build context %s: %w", spec.BuildContext, err)
 	}
-	commitOut, _ := exec.CommandContext(ctx, w.Cfg.GitBinary, "-C", cloneDir, "rev-parse", "HEAD").Output()
-	commit := strings.TrimSpace(string(commitOut))
-	if len(commit) > 12 {
-		commit = commit[:12]
+	var dockerfilePath string
+	if spec.BuildType == BuildStatic {
+		dockerfilePath = filepath.Join(workDir, "Dockerfile.podploy-static")
+		if err := os.WriteFile(dockerfilePath, []byte(StaticDockerfile(w.Cfg.CaddyImage, spec.ContainerPort)), 0600); err != nil {
+			return "", commit, err
+		}
+		log("==> Static site: serving " + spec.BuildContext + " with Caddy on port " + fmt.Sprint(spec.ContainerPort))
+	} else {
+		dockerfile, err := resolveInside(cloneDir, spec.Dockerfile)
+		if err != nil {
+			return "", commit, fmt.Errorf("Dockerfile %s: %w. Check the Dockerfile path in the app settings, or choose the static site build type", spec.Dockerfile, err)
+		}
+		dockerfilePath = filepath.Join(cloneDir, dockerfile)
 	}
-	if commit == "" {
-		commit = fmt.Sprintf("build-%d", time.Now().Unix())
-	}
-	image := fmt.Sprintf("localhost/podploy-%s:%s", spec.Slug, commit)
-	log("==> Building image " + image + " from " + spec.Dockerfile + " (context " + spec.BuildContext + ")")
-	args := append([]string{"build", "--pull=missing", "--file", filepath.Join(cloneDir, dockerfile), "--tag", image}, spec.BuildArgFlags()...)
+	w.setStage(deploymentID, "build")
+	image := fmt.Sprintf("localhost/podploy-%s:%s", spec.Slug, tag)
+	log("==> Building image " + image)
+	args := append([]string{"build", "--pull=missing", "--file", dockerfilePath, "--tag", image, "--label", "podploy.app=" + spec.Slug}, spec.BuildArgFlags()...)
 	args = append(args, filepath.Join(cloneDir, contextDir))
-	buildOut, buildErr := w.Podman.RunWithEnv(ctx, time.Duration(w.Cfg.MaxBuildMinutes)*time.Minute, []string{"REGISTRY_AUTH_FILE=" + w.authFile()}, args...)
-	if strings.TrimSpace(buildOut) != "" {
-		log(strings.TrimSpace(buildOut))
+	bin := w.Podman.Binary
+	if bin == "" {
+		bin = "podman"
 	}
-	if buildErr != nil {
-		return "", "", fmt.Errorf("image build failed: %w", buildErr)
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = append(os.Environ(), "REGISTRY_AUTH_FILE="+w.authFile())
+	buildStart := time.Now()
+	if err := runStreaming(cmd, log); err != nil {
+		return "", commit, fmt.Errorf("image build failed: %w", err)
 	}
+	log(fmt.Sprintf("==> Image built in %s", time.Since(buildStart).Round(time.Second)))
 	return image, commit, nil
+}
+
+// runStreaming runs cmd and passes each line of its combined output to log
+// as it is produced.
+func runStreaming(cmd *exec.Cmd, log func(string)) error {
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+	if err := cmd.Start(); err != nil {
+		pw.Close()
+		return err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sc := bufio.NewScanner(pr)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			// Progress output rewrites the same line with carriage returns;
+			// keep only the final state of each line.
+			line := sc.Text()
+			if i := strings.LastIndexByte(strings.TrimRight(line, "\r"), '\r'); i >= 0 {
+				line = line[i+1:]
+			}
+			log(strings.TrimRight(line, "\r"))
+		}
+		_, _ = io.Copy(io.Discard, pr)
+	}()
+	err := cmd.Wait()
+	pw.Close()
+	<-done
+	return err
 }
 
 // pullImage pulls a registry image and pins it under a local tag named after
@@ -238,11 +436,13 @@ func (w *Worker) buildFromGit(ctx context.Context, spec AppSpec, log func(string
 func (w *Worker) pullImage(ctx context.Context, spec AppSpec, log func(string)) (string, string, error) {
 	env := []string{"REGISTRY_AUTH_FILE=" + w.authFile()}
 	log("==> Pulling image " + spec.Image)
-	out, err := w.Podman.RunWithEnv(ctx, 30*time.Minute, env, "pull", spec.Image)
-	if strings.TrimSpace(out) != "" {
-		log(strings.TrimSpace(out))
+	bin := w.Podman.Binary
+	if bin == "" {
+		bin = "podman"
 	}
-	if err != nil {
+	pull := exec.CommandContext(ctx, bin, "pull", spec.Image)
+	pull.Env = append(os.Environ(), env...)
+	if err := runStreaming(pull, log); err != nil {
 		return "", "", fmt.Errorf("image pull failed: %w", err)
 	}
 	idOut, err := w.Podman.RunWithEnv(ctx, time.Minute, env, "image", "inspect", "--format", "{{.Id}}", spec.Image)
@@ -279,7 +479,16 @@ func (w *Worker) ApplyImage(ctx context.Context, appID int64, image string) erro
 	return w.applyImage(ctx, spec, image, func(string) {})
 }
 
+func (w *Worker) applyImageStaged(ctx context.Context, deploymentID int64, spec AppSpec, image string, log func(string)) error {
+	return w.applyImageWith(ctx, spec, image, log, func(st string) { w.setStage(deploymentID, st) })
+}
+
 func (w *Worker) applyImage(ctx context.Context, spec AppSpec, image string, log func(string)) error {
+	return w.applyImageWith(ctx, spec, image, log, func(string) {})
+}
+
+func (w *Worker) applyImageWith(ctx context.Context, spec AppSpec, image string, log func(string), stage func(string)) error {
+	stage("release")
 	if err := w.writeEnvFile(spec.Slug, spec.Env); err != nil {
 		return fmt.Errorf("write application environment: %w", err)
 	}
@@ -317,16 +526,93 @@ func (w *Worker) applyImage(ctx context.Context, spec AppSpec, image string, log
 		log(strings.TrimSpace(string(startOut)))
 	}
 	if startErr != nil {
+		w.logUnitTail(ctx, unit, log)
 		restorePrevious()
 		return fmt.Errorf("application service failed to start: %w", startErr)
 	}
+	stage("health")
 	if spec.HealthPath != "" {
-		if !w.waitHealthy(ctx, spec.HostPort, spec.HealthPath, 45*time.Second) {
+		log(fmt.Sprintf("==> Waiting for http://127.0.0.1:%d%s to answer 2xx/3xx", spec.HostPort, spec.HealthPath))
+		if !w.waitHealthy(ctx, spec.HostPort, spec.HealthPath, 60*time.Second) {
+			w.logUnitTail(ctx, unit, log)
 			restorePrevious()
-			return fmt.Errorf("health check failed; previous Quadlet restored where available")
+			return fmt.Errorf("health check failed; the previous release was restored where available")
+		}
+		log("==> Health check passed")
+	}
+	// A container that exits right away (bad command, missing env) leaves
+	// systemd restarting it. Confirm the unit stays active.
+	log("==> Checking that the service stays up")
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(w.settleDelay()):
+	}
+	if out, _ := exec.CommandContext(ctx, w.Cfg.SystemctlBinary, "--user", "is-active", unit).Output(); strings.TrimSpace(string(out)) != "active" {
+		w.logUnitTail(ctx, unit, log)
+		restorePrevious()
+		return fmt.Errorf("the application exited after starting (service state %q); the previous release was restored where available", strings.TrimSpace(string(out)))
+	}
+	log("==> Service is running")
+	return nil
+}
+
+func (w *Worker) settleDelay() time.Duration {
+	if w.SettleDelay > 0 {
+		return w.SettleDelay
+	}
+	return 5 * time.Second
+}
+
+// logUnitTail copies the last lines of the app container's output into the
+// deployment log so a failed start explains itself.
+func (w *Worker) logUnitTail(ctx context.Context, unit string, log func(string)) {
+	out, err := exec.CommandContext(ctx, "journalctl", "--user", "-u", unit, "-n", "40", "--no-pager", "-o", "cat").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) == "" {
+		return
+	}
+	log("==> Last service output:")
+	for _, l := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+		log("    " + l)
+	}
+}
+
+// pruneImages removes release images of this app beyond the newest
+// KeepImages successful ones. The running and previous images are kept.
+func (w *Worker) pruneImages(spec AppSpec) []string {
+	rows, err := w.DB.Query(`SELECT image_tag FROM deployments WHERE app_id=? AND status='success' AND image_tag!='' ORDER BY id DESC`, spec.ID)
+	if err != nil {
+		return nil
+	}
+	keep := map[string]bool{}
+	for _, r := range rows {
+		if len(keep) >= spec.KeepImages {
+			break
+		}
+		keep[strVal(r["image_tag"])] = true
+	}
+	cur, _ := w.DB.Query(`SELECT current_image FROM apps WHERE id=?`, spec.ID)
+	if len(cur) > 0 {
+		keep[strVal(cur[0]["current_image"])] = true
+	}
+	keep[spec.CurrentImage] = true
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	prefix := "localhost/podploy-" + spec.Slug + ":"
+	out, err := w.Podman.Must(ctx, "images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", "reference=localhost/podploy-"+spec.Slug)
+	if err != nil {
+		return nil
+	}
+	var removed []string
+	for _, ref := range strings.Fields(out) {
+		if !strings.HasPrefix(ref, prefix) || keep[ref] {
+			continue
+		}
+		if _, err := w.Podman.Must(ctx, "rmi", ref); err == nil {
+			removed = append(removed, strings.TrimPrefix(ref, prefix))
 		}
 	}
-	return nil
+	return removed
 }
 
 // resolveInside resolves rel (following symlinks) and requires the result to
@@ -362,14 +648,85 @@ func (w *Worker) appendLog(id int64, line string) {
 	}
 }
 func (w *Worker) finish(id int64, status, message string) {
-	w.appendLog(id, "ERROR: "+message)
+	prefix := "ERROR: "
+	if status == "canceled" {
+		prefix = "==> "
+	}
+	w.appendLog(id, prefix+message)
 	_, _ = w.DB.Exec(`UPDATE deployments SET status=?, finished_at=? WHERE id=?`, status, now(), id)
-	if w.OnEvent != nil {
-		w.OnEvent("deployment.status", map[string]any{"deployment_id": id, "status": status, "message": message})
+	rows, _ := w.DB.Query(`SELECT a.id,a.name,d.commit_sha FROM deployments d JOIN apps a ON a.id=d.app_id WHERE d.id=?`, id)
+	app, appID, commit := "", int64(0), ""
+	if len(rows) > 0 {
+		app, appID, commit = strVal(rows[0]["name"]), intVal(rows[0]["id"]), strVal(rows[0]["commit_sha"])
 	}
-	if w.Notify != nil {
-		w.Notify("Podploy deployment " + status + ": " + message)
+	w.event("deployment.status", map[string]any{"deployment_id": id, "status": status, "message": message, "app": app, "app_id": appID})
+	if w.Notify != nil && status == "failed" {
+		msg := fmt.Sprintf("❌ %s deployment #%d failed: %s", app, id, message)
+		if commit != "" {
+			msg += "\nCommit: " + short(commit)
+		}
+		w.Notify(msg + w.dashboardLink(appID))
 	}
+}
+
+// deployLog buffers log lines for the database (one write per batch, not
+// per line) while publishing every line to live viewers immediately.
+type deployLog struct {
+	w    *Worker
+	id   int64
+	mu   sync.Mutex
+	buf  []string
+	last time.Time
+	stop chan struct{}
+	once sync.Once
+}
+
+func newDeployLog(w *Worker, id int64) *deployLog {
+	l := &deployLog{w: w, id: id, stop: make(chan struct{})}
+	go func() {
+		t := time.NewTicker(300 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-l.stop:
+				return
+			case <-t.C:
+				l.flush()
+			}
+		}
+	}()
+	return l
+}
+
+func (l *deployLog) Line(s string) {
+	l.w.event("deployment.log", map[string]any{"deployment_id": l.id, "line": s})
+	l.mu.Lock()
+	l.buf = append(l.buf, s)
+	// Write right away when the log has been quiet, so a viewer that opens
+	// the deployment sees everything; batch during bursts of output.
+	due := len(l.buf) >= 200 || time.Since(l.last) > 300*time.Millisecond
+	l.mu.Unlock()
+	if due {
+		l.flush()
+	}
+}
+
+func (l *deployLog) flush() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.buf) == 0 {
+		return
+	}
+	text := strings.Join(l.buf, "\n") + "\n"
+	l.buf = l.buf[:0]
+	l.last = time.Now()
+	_, _ = l.w.DB.Exec(`UPDATE deployments SET log_text=substr(log_text || ?, -200000) WHERE id=?`, text, l.id)
+}
+
+// Close flushes buffered lines; it is safe to call more than once.
+func (l *deployLog) Close() {
+	l.once.Do(func() { close(l.stop) })
+	l.flush()
 }
 func (w *Worker) writeEnvFile(slug string, env map[string]string) error {
 	text, err := FormatEnvFile(env)

@@ -484,6 +484,10 @@ func (s *Server) githubAppWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	queued, waiting := 0, 0
+	if len(repos) == 0 {
+		writeJSON(w, 202, map[string]any{"ok": true, "ignored": true, "reason": "repository not imported in PodPloy"})
+		return
+	}
 	for _, x := range repos {
 		q, wa, ignored := s.triggerPush(iv(x["id"]), "github", p)
 		if ignored != "" {

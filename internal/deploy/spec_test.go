@@ -141,3 +141,17 @@ func TestBuildArgFlagsSorted(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestMatchesPathsAndStaticDockerfile(t *testing.T) {
+	s := AppSpec{WatchPaths: []string{"services/api"}}
+	if !s.MatchesPaths([]string{"services/api/main.go"}) || s.MatchesPaths([]string{"services/apiary/x"}) || !s.MatchesPaths(nil) {
+		t.Fatal("watch path matching is wrong")
+	}
+	if !(AppSpec{}).MatchesPaths([]string{"anything"}) {
+		t.Fatal("no watch paths must match every push")
+	}
+	df := StaticDockerfile("docker.io/library/caddy:2-alpine", 8080)
+	if !strings.Contains(df, "FROM docker.io/library/caddy:2-alpine") || !strings.Contains(df, ":8080 {") || !strings.Contains(df, "COPY . /srv") {
+		t.Fatalf("unexpected static Dockerfile:\n%s", df)
+	}
+}

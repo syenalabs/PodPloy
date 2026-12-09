@@ -25,6 +25,9 @@ import (
 	"github.com/syenalabs/podploy/internal/store"
 )
 
+// Version is the PodPloy release shown in the dashboard and /api/health.
+var Version = "0.2.0"
+
 //go:embed web/*
 var webFS embed.FS
 
@@ -58,6 +61,7 @@ func New(cfg config.Config, db *store.DB, key []byte, pc podman.Client, worker *
 	}
 	s.routes()
 	s.gitRoutes()
+	s.cicdRoutes()
 	if worker != nil {
 		worker.OnEvent = s.publishEvent
 	}
@@ -151,6 +155,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	s.subscribers[ch] = struct{}{}
 	s.eventsMu.Unlock()
 	defer func() { s.eventsMu.Lock(); delete(s.subscribers, ch); close(ch); s.eventsMu.Unlock() }()
+	noWriteTimeout(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -269,7 +274,7 @@ func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 	w.Write(b)
 }
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": true, "service": "podploy", "version": "0.1.0", "time": time.Now().UTC()})
+	writeJSON(w, 200, map[string]any{"ok": true, "service": "podploy", "version": Version, "time": time.Now().UTC()})
 }
 func (s *Server) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -425,7 +430,8 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	v, _ := s.session(r)
-	writeJSON(w, 200, map[string]any{"username": v.Username, "csrf": v.CSRF})
+	host, _ := os.Hostname()
+	writeJSON(w, 200, map[string]any{"username": v.Username, "csrf": v.CSRF, "hostname": host, "version": Version})
 }
 func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	var in struct {

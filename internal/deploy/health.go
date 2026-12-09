@@ -17,5 +17,5 @@ func healthRequest(ctx context.Context, target string) (bool, error) {
 		return false, err
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 500, nil
+	return resp.StatusCode >= 200 && resp.StatusCode < 400, nil
 }
