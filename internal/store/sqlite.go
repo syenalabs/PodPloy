@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"unsafe"
@@ -248,7 +249,7 @@ func Migrate(d *DB) error {
 		`CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, csrf_token TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS repositories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, provider TEXT NOT NULL, clone_url TEXT NOT NULL, default_branch TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', token_enc TEXT NOT NULL DEFAULT '', webhook_secret_enc TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS apps (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, slug TEXT NOT NULL UNIQUE, repo_id INTEGER NOT NULL REFERENCES repositories(id), branch TEXT NOT NULL, dockerfile TEXT NOT NULL DEFAULT 'Dockerfile', container_port INTEGER NOT NULL, host_port INTEGER NOT NULL UNIQUE, network_mode TEXT NOT NULL DEFAULT 'bridge', health_path TEXT NOT NULL DEFAULT '', domain TEXT NOT NULL DEFAULT '', admin_app INTEGER NOT NULL DEFAULT 0, auto_deploy INTEGER NOT NULL DEFAULT 1, require_approval INTEGER NOT NULL DEFAULT 0, env_enc TEXT NOT NULL DEFAULT '', current_image TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'created', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS apps (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, slug TEXT NOT NULL UNIQUE, repo_id INTEGER REFERENCES repositories(id), branch TEXT NOT NULL, dockerfile TEXT NOT NULL DEFAULT 'Dockerfile', container_port INTEGER NOT NULL, host_port INTEGER NOT NULL UNIQUE, network_mode TEXT NOT NULL DEFAULT 'bridge', health_path TEXT NOT NULL DEFAULT '', domain TEXT NOT NULL DEFAULT '', admin_app INTEGER NOT NULL DEFAULT 0, auto_deploy INTEGER NOT NULL DEFAULT 1, require_approval INTEGER NOT NULL DEFAULT 0, env_enc TEXT NOT NULL DEFAULT '', current_image TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'created', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS deployments (id INTEGER PRIMARY KEY AUTOINCREMENT, app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE, status TEXT NOT NULL, commit_sha TEXT NOT NULL DEFAULT '', image_tag TEXT NOT NULL DEFAULT '', previous_image TEXT NOT NULL DEFAULT '', log_text TEXT NOT NULL DEFAULT '', trigger_source TEXT NOT NULL DEFAULT 'manual', requested_by TEXT NOT NULL DEFAULT '', scheduled_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, started_at TEXT NOT NULL DEFAULT '', finished_at TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_enc TEXT NOT NULL, updated_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', details TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
@@ -305,6 +306,73 @@ func Migrate(d *DB) error {
 		{"full_name", `ALTER TABLE repositories ADD COLUMN full_name TEXT NOT NULL DEFAULT ''`},
 	}); err != nil {
 		return err
+	}
+	if err := allowImageApps(d); err != nil {
+		return err
+	}
+	if err := addMissingColumns(d, "apps", [][2]string{
+		{"source_type", `ALTER TABLE apps ADD COLUMN source_type TEXT NOT NULL DEFAULT 'git'`},
+		{"image", `ALTER TABLE apps ADD COLUMN image TEXT NOT NULL DEFAULT ''`},
+		{"build_context", `ALTER TABLE apps ADD COLUMN build_context TEXT NOT NULL DEFAULT '.'`},
+		{"build_args_enc", `ALTER TABLE apps ADD COLUMN build_args_enc TEXT NOT NULL DEFAULT ''`},
+		{"publish_address", `ALTER TABLE apps ADD COLUMN publish_address TEXT NOT NULL DEFAULT '127.0.0.1'`},
+		{"extra_ports", `ALTER TABLE apps ADD COLUMN extra_ports TEXT NOT NULL DEFAULT ''`},
+		{"network_name", `ALTER TABLE apps ADD COLUMN network_name TEXT NOT NULL DEFAULT ''`},
+		{"volumes", `ALTER TABLE apps ADD COLUMN volumes TEXT NOT NULL DEFAULT ''`},
+		{"restart_policy", `ALTER TABLE apps ADD COLUMN restart_policy TEXT NOT NULL DEFAULT 'always'`},
+		{"memory_limit", `ALTER TABLE apps ADD COLUMN memory_limit TEXT NOT NULL DEFAULT ''`},
+		{"cpu_limit", `ALTER TABLE apps ADD COLUMN cpu_limit TEXT NOT NULL DEFAULT ''`},
+		{"command", `ALTER TABLE apps ADD COLUMN command TEXT NOT NULL DEFAULT ''`},
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// allowImageApps makes apps.repo_id nullable so an app can run a prebuilt
+// registry image without a Git repository. SQLite cannot drop NOT NULL in
+// place, so the table is rebuilt once, with foreign keys off so the rebuild
+// does not cascade into deployments.
+func allowImageApps(d *DB) error {
+	cols, err := d.Query(`PRAGMA table_info(apps)`)
+	if err != nil {
+		return err
+	}
+	var names []string
+	needed := false
+	for _, c := range cols {
+		names = append(names, fmt.Sprint(c["name"]))
+		if c["name"] == "repo_id" && fmt.Sprint(c["notnull"]) == "1" {
+			needed = true
+		}
+	}
+	if !needed {
+		return nil
+	}
+	create, err := d.Query(`SELECT sql FROM sqlite_master WHERE type='table' AND name='apps'`)
+	if err != nil || len(create) == 0 {
+		return fmt.Errorf("read apps schema: %v", err)
+	}
+	ddl := fmt.Sprint(create[0]["sql"])
+	nullable := strings.Replace(ddl, "repo_id INTEGER NOT NULL REFERENCES", "repo_id INTEGER REFERENCES", 1)
+	if nullable == ddl {
+		return fmt.Errorf("unexpected apps schema; cannot make repo_id optional")
+	}
+	nullable = regexp.MustCompile(`^CREATE TABLE (IF NOT EXISTS )?"?apps"?\s*\(`).ReplaceAllString(nullable, "CREATE TABLE apps_new (")
+	if !strings.HasPrefix(nullable, "CREATE TABLE apps_new (") {
+		return fmt.Errorf("unexpected apps schema header; cannot make repo_id optional")
+	}
+	list := strings.Join(names, ",")
+	if _, err := d.Exec(`PRAGMA foreign_keys=OFF`); err != nil {
+		return err
+	}
+	defer d.Exec(`PRAGMA foreign_keys=ON`)
+	steps := []string{`BEGIN`, `DROP TABLE IF EXISTS apps_new`, nullable, `INSERT INTO apps_new(` + list + `) SELECT ` + list + ` FROM apps`, `DROP TABLE apps`, `ALTER TABLE apps_new RENAME TO apps`, `COMMIT`}
+	for _, q := range steps {
+		if _, err := d.Exec(q); err != nil {
+			_, _ = d.Exec(`ROLLBACK`)
+			return fmt.Errorf("make apps.repo_id optional: %w", err)
+		}
 	}
 	return nil
 }

@@ -26,7 +26,8 @@ Builds execute Dockerfile instructions. A rootless container engine reduces host
 - Dashboard default: `127.0.0.1:8100`.
 - Caddy origin: `127.0.0.1:8080`.
 - Cloudflared uses host network to reach the loopback Caddy listener.
-- Bridge-mode apps publish to loopback only.
+- Bridge-mode and custom-network apps publish to loopback by default. An administrator can choose to publish on all interfaces (`0.0.0.0`) per app; that exposes the port on LAN/public addresses, so apply host firewall rules.
+- Application volumes may bind-mount host paths the Podploy account can read. Only mount what the app needs, and prefer `:ro`.
 - Host-mode apps use the host network namespace and may bind host/LAN interfaces. Use with care and apply host firewall rules.
 
 Cloudflare Tunnel does not authenticate users. Protect the dashboard hostname with Cloudflare Access or another identity-aware access layer.

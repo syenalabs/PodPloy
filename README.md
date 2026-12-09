@@ -91,13 +91,27 @@ Open the dashboard by using the configured route or, for local testing, `http://
 
 1. In **Git sources**, click **Connect GitHub** (creates and installs a private GitHub App) or **Connect Gitea** (OAuth2), then import a repository. See [docs/git-and-webhooks.md](docs/git-and-webhooks.md). A manual HTTPS clone URL + access token is still available as a fallback.
 2. Set a strong webhook secret.
-3. Create an application. Set branch, Dockerfile path, container port, host port, optional health path/domain, and environment variables.
+3. In **Applications**, click **New application**. Choose the repository, branch, Dockerfile path, build context and optional build arguments, then the container port, host port, network, environment variables, volumes and runtime limits (see *Application settings* below).
 4. Configure the webhook URL shown in the dashboard. GitHub/Gitea push events are checked against an HMAC-SHA256 signature before jobs are queued.
 5. Choose automatic deployment or manual approval. The native Go worker clones the branch, builds with Podman, writes a Quadlet, reloads user systemd, restarts the service, and runs the optional HTTP health check.
 
 Scheduled deployments are stored in SQLite and are evaluated by the worker scheduler every five seconds. They survive a Podploy service restart. If an application requires approval, a scheduled job becomes `waiting_approval` when its scheduled time arrives.
 
 **Only connect repositories you trust.** Dockerfiles execute build instructions through the rootless Podman build engine under the Podploy account. The worker is not a hardened multi-tenant build sandbox.
+
+## Application settings
+
+Every application is created and edited from one dialog (**Applications → New application**, or **Settings** on an existing app).
+
+- **Deploy from**: a Git repository (Podploy clones it and builds the Dockerfile with `podman build`) or a prebuilt Docker image from a registry (Podploy pulls it on every deploy and pins it under a local tag, so rollback returns to the exact image even when `:latest` moves). Log in to private registries under **Registries** first.
+- **Build**: Dockerfile path and build context are relative to the repository root; build arguments are passed as `--build-arg` and stored encrypted.
+- **Network**: default bridge (isolated), a Podman network created under **Networks** (apps on the same network reach each other by container name, `podploy-app-<name>`), or host networking.
+- **Publish ports on**: `127.0.0.1` (default; reach the app through Caddy/Cloudflare Tunnel) or `0.0.0.0` (also reachable on the LAN/public IP; check your firewall). Extra ports take `HOST:CONTAINER[/udp]` lines.
+- **Environment variables**: `KEY=VALUE` lines; a pasted `.env` file works. Values are encrypted in SQLite and written to a mode-0600 `app.env` at deploy time.
+- **Volumes**: `volume-name:/path` or `/host/path:/path`, with an optional `:ro`. Host directories are created if missing. Volumes are never deleted with the app.
+- **Runtime**: restart policy (always / on failure / never), memory and CPU limits, and an optional start command override.
+
+Saved settings apply on the next deploy. **Save & restart** applies them right away on the current image without rebuilding.
 
 ## LAN device access for deployed applications
 

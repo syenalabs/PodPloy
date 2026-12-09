@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/syenalabs/podploy/internal/deploy"
 	"github.com/syenalabs/podploy/internal/edge"
 	"github.com/syenalabs/podploy/internal/notify"
 	"github.com/syenalabs/podploy/internal/security"
@@ -534,8 +535,10 @@ func (s *Server) repositoryTest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "branches": strings.Split(strings.TrimSpace(string(out)), "\n")})
 }
 
+const appListColumns = `a.id,a.name,a.slug,a.source_type,a.image,a.repo_id,COALESCE(r.name,'') AS repository,a.branch,a.dockerfile,a.build_context,a.container_port,a.host_port,a.publish_address,a.extra_ports,a.network_mode,a.network_name,a.volumes,a.restart_policy,a.memory_limit,a.cpu_limit,a.command,a.health_path,a.domain,a.auto_deploy,a.require_approval,a.current_image,a.status,a.created_at,a.updated_at`
+
 func (s *Server) apps(w http.ResponseWriter, r *http.Request) {
-	rows, e := s.DB.Query(`SELECT a.id,a.name,a.slug,a.repo_id,r.name AS repository,a.branch,a.dockerfile,a.container_port,a.host_port,a.network_mode,a.health_path,a.domain,a.auto_deploy,a.require_approval,a.current_image,a.status,a.created_at,a.updated_at FROM apps a JOIN repositories r ON r.id=a.repo_id ORDER BY a.id DESC`)
+	rows, e := s.DB.Query(`SELECT ` + appListColumns + ` FROM apps a LEFT JOIN repositories r ON r.id=a.repo_id ORDER BY a.id DESC`)
 	if e != nil {
 		writeError(w, 500, e.Error())
 		return
@@ -548,109 +551,234 @@ func (s *Server) appGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid app ID")
 		return
 	}
-	rows, e := s.DB.Query(`SELECT a.id,a.name,a.slug,a.repo_id,r.name AS repository,a.branch,a.dockerfile,a.container_port,a.host_port,a.network_mode,a.health_path,a.domain,a.auto_deploy,a.require_approval,a.current_image,a.status,a.created_at,a.updated_at FROM apps a JOIN repositories r ON r.id=a.repo_id WHERE a.id=?`, id)
+	rows, e := s.DB.Query(`SELECT `+appListColumns+` FROM apps a LEFT JOIN repositories r ON r.id=a.repo_id WHERE a.id=?`, id)
 	if e != nil || len(rows) == 0 {
 		writeError(w, 404, "app not found")
 		return
 	}
-	deps, _ := s.DB.Query(`SELECT id,status,commit_sha,image_tag,previous_image,trigger_source,created_at,finished_at FROM deployments WHERE app_id=? ORDER BY id DESC LIMIT 20`, id)
-	writeJSON(w, 200, map[string]any{"app": rows[0], "deployments": deps})
-}
-func (s *Server) appCreate(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Name            string            `json:"name"`
-		RepoID          int64             `json:"repo_id"`
-		Branch          string            `json:"branch"`
-		Dockerfile      string            `json:"dockerfile"`
-		ContainerPort   int               `json:"container_port"`
-		HostPort        int               `json:"host_port"`
-		NetworkMode     string            `json:"network_mode"`
-		HealthPath      string            `json:"health_path"`
-		Domain          string            `json:"domain"`
-		AutoDeploy      bool              `json:"auto_deploy"`
-		RequireApproval bool              `json:"require_approval"`
-		Env             map[string]string `json:"env"`
-	}
-	if !decodeJSON(w, r, &in) {
-		return
-	}
-	in.Name = strings.TrimSpace(in.Name)
-	slug := slugify(in.Name)
-	if slug == "" || len(in.Name) > 80 {
-		writeError(w, 400, "app name is required and must be under 80 characters")
-		return
-	}
-	if !branchNameOK(in.Branch) {
-		writeError(w, 400, "invalid branch name")
-		return
-	}
-	if in.Dockerfile == "" {
-		in.Dockerfile = "Dockerfile"
-	}
-	if in.NetworkMode == "" {
-		in.NetworkMode = "bridge"
-	}
-	if in.NetworkMode != "bridge" && in.NetworkMode != "host" {
-		writeError(w, 400, "network_mode must be bridge or host")
-		return
-	}
-	if in.ContainerPort < 1 || in.ContainerPort > 65535 || in.HostPort < 1024 || in.HostPort > 65535 {
-		writeError(w, 400, "container port must be 1-65535 and host port 1024-65535")
-		return
-	}
-	if in.NetworkMode == "host" && in.HostPort != in.ContainerPort {
-		writeError(w, 400, "host networking requires host_port and container_port to be identical")
-		return
-	}
-	if !edge.ValidDomain(in.Domain) {
-		writeError(w, 400, "invalid domain")
-		return
-	}
-	if in.Domain != "" {
-		used, err := s.DB.Query(`SELECT id FROM apps WHERE domain=?`, in.Domain)
-		if err != nil {
-			writeError(w, 500, err.Error())
-			return
-		}
-		if len(used) > 0 {
-			writeError(w, 409, "this hostname is already assigned to another application")
-			return
-		}
-	}
-	repo, e := s.DB.Query(`SELECT id FROM repositories WHERE id=?`, in.RepoID)
-	if e != nil || len(repo) == 0 {
-		writeError(w, 400, "repository does not exist")
-		return
-	}
-	if in.Env == nil {
-		in.Env = map[string]string{}
-	}
-	env, err := formatEnv(in.Env)
-	if err != nil {
-		writeError(w, 400, err.Error())
-		return
-	}
-	enc, err := security.Encrypt(s.Key, env)
+	spec, err := deploy.LoadSpec(s.DB, s.Key, id)
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
 	}
-	auto := 1
-	if !in.AutoDeploy {
-		auto = 0
+	app := rows[0]
+	// The dashboard is single-administrator; values are returned so they can be edited.
+	app["env"] = spec.Env
+	app["build_args"] = spec.BuildArgs
+	deps, _ := s.DB.Query(`SELECT id,status,commit_sha,image_tag,previous_image,trigger_source,created_at,finished_at FROM deployments WHERE app_id=? ORDER BY id DESC LIMIT 20`, id)
+	writeJSON(w, 200, map[string]any{"app": app, "deployments": deps})
+}
+
+// appInput is the body of POST /api/apps and PUT /api/apps/{id}.
+type appInput struct {
+	Name            string            `json:"name"`
+	SourceType      string            `json:"source_type"`
+	Image           string            `json:"image"`
+	RepoID          int64             `json:"repo_id"`
+	Branch          string            `json:"branch"`
+	Dockerfile      string            `json:"dockerfile"`
+	BuildContext    string            `json:"build_context"`
+	BuildArgs       map[string]string `json:"build_args"`
+	ContainerPort   int               `json:"container_port"`
+	HostPort        int               `json:"host_port"`
+	PublishAddress  string            `json:"publish_address"`
+	Ports           []string          `json:"ports"`
+	NetworkMode     string            `json:"network_mode"`
+	NetworkName     string            `json:"network_name"`
+	Volumes         []string          `json:"volumes"`
+	RestartPolicy   string            `json:"restart_policy"`
+	MemoryLimit     string            `json:"memory_limit"`
+	CPULimit        string            `json:"cpu_limit"`
+	Command         string            `json:"command"`
+	HealthPath      string            `json:"health_path"`
+	Domain          string            `json:"domain"`
+	AutoDeploy      bool              `json:"auto_deploy"`
+	RequireApproval bool              `json:"require_approval"`
+	Env             map[string]string `json:"env"`
+}
+
+// appRecord validates input and returns the column values to store.
+// selfID is the app being edited (0 when creating), for uniqueness checks.
+func (s *Server) appRecord(in appInput, selfID int64) (deploy.AppSpec, map[string]any, int, error) {
+	spec := deploy.AppSpec{
+		Name: strings.TrimSpace(in.Name), SourceType: in.SourceType, Image: in.Image, RepoID: in.RepoID, Branch: strings.TrimSpace(in.Branch),
+		Dockerfile: strings.TrimSpace(in.Dockerfile), BuildContext: strings.TrimSpace(in.BuildContext), BuildArgs: in.BuildArgs,
+		ContainerPort: in.ContainerPort, HostPort: in.HostPort, PublishAddress: in.PublishAddress, ExtraPorts: in.Ports,
+		NetworkMode: in.NetworkMode, NetworkName: strings.TrimSpace(in.NetworkName), Volumes: in.Volumes, RestartPolicy: in.RestartPolicy,
+		MemoryLimit: in.MemoryLimit, CPULimit: in.CPULimit, Command: in.Command, HealthPath: strings.TrimSpace(in.HealthPath),
+		Domain: strings.TrimSpace(in.Domain), Env: in.Env,
 	}
-	approval := 0
-	if in.RequireApproval {
-		approval = 1
+	if spec.Env == nil {
+		spec.Env = map[string]string{}
 	}
-	res, err := s.DB.Exec(`INSERT INTO apps(name,slug,repo_id,branch,dockerfile,container_port,host_port,network_mode,health_path,domain,auto_deploy,require_approval,env_enc,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, in.Name, slug, in.RepoID, in.Branch, in.Dockerfile, in.ContainerPort, in.HostPort, in.NetworkMode, in.HealthPath, in.Domain, auto, approval, enc, "created", now(), now())
+	if spec.BuildArgs == nil {
+		spec.BuildArgs = map[string]string{}
+	}
+	if spec.ExtraPorts == nil {
+		spec.ExtraPorts = []string{}
+	}
+	if spec.Volumes == nil {
+		spec.Volumes = []string{}
+	}
+	if slugify(spec.Name) == "" || len(spec.Name) > 80 {
+		return spec, nil, 400, fmt.Errorf("app name is required and must be under 80 characters")
+	}
+	if err := spec.Normalize(); err != nil {
+		return spec, nil, 400, err
+	}
+	if !edge.ValidDomain(spec.Domain) {
+		return spec, nil, 400, fmt.Errorf("invalid domain")
+	}
+	if spec.Domain != "" {
+		used, err := s.DB.Query(`SELECT id FROM apps WHERE domain=? AND id!=?`, spec.Domain, selfID)
+		if err != nil {
+			return spec, nil, 500, err
+		}
+		if len(used) > 0 {
+			return spec, nil, 409, fmt.Errorf("this hostname is already assigned to another application")
+		}
+	}
+	used, err := s.DB.Query(`SELECT name FROM apps WHERE host_port=? AND id!=?`, spec.HostPort, selfID)
 	if err != nil {
+		return spec, nil, 500, err
+	}
+	if len(used) > 0 {
+		return spec, nil, 409, fmt.Errorf("host port %d is already used by %s", spec.HostPort, str(used[0]["name"]))
+	}
+	var repoID any
+	if spec.SourceType == deploy.SourceGit {
+		repo, e := s.DB.Query(`SELECT id FROM repositories WHERE id=?`, spec.RepoID)
+		if e != nil || len(repo) == 0 {
+			return spec, nil, 400, fmt.Errorf("repository does not exist")
+		}
+		repoID = spec.RepoID
+	}
+	envText, err := deploy.FormatEnvFile(spec.Env)
+	if err != nil {
+		return spec, nil, 400, fmt.Errorf("environment: %w", err)
+	}
+	envEnc, err := security.Encrypt(s.Key, envText)
+	if err != nil {
+		return spec, nil, 500, err
+	}
+	argsText, err := deploy.FormatEnvFile(spec.BuildArgs)
+	if err != nil {
+		return spec, nil, 400, fmt.Errorf("build arguments: %w", err)
+	}
+	argsEnc, err := security.Encrypt(s.Key, argsText)
+	if err != nil {
+		return spec, nil, 500, err
+	}
+	return spec, map[string]any{
+		"name": spec.Name, "source_type": spec.SourceType, "image": spec.Image, "repo_id": repoID, "branch": spec.Branch,
+		"dockerfile": spec.Dockerfile, "build_context": spec.BuildContext, "build_args_enc": argsEnc,
+		"container_port": spec.ContainerPort, "host_port": spec.HostPort, "publish_address": spec.PublishAddress,
+		"extra_ports": strings.Join(spec.ExtraPorts, "\n"), "network_mode": spec.NetworkMode, "network_name": spec.NetworkName,
+		"volumes": strings.Join(spec.Volumes, "\n"), "restart_policy": spec.RestartPolicy, "memory_limit": spec.MemoryLimit,
+		"cpu_limit": spec.CPULimit, "command": spec.Command, "health_path": spec.HealthPath, "domain": spec.Domain,
+		"auto_deploy": boolInt(in.AutoDeploy), "require_approval": boolInt(in.RequireApproval), "env_enc": envEnc,
+	}, 0, nil
+}
+
+// appFieldOrder fixes the column order for INSERT and UPDATE statements.
+var appFieldOrder = []string{"name", "source_type", "image", "repo_id", "branch", "dockerfile", "build_context", "build_args_enc", "container_port", "host_port", "publish_address", "extra_ports", "network_mode", "network_name", "volumes", "restart_policy", "memory_limit", "cpu_limit", "command", "health_path", "domain", "auto_deploy", "require_approval", "env_enc"}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (s *Server) appCreate(w http.ResponseWriter, r *http.Request) {
+	var in appInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	spec, rec, code, err := s.appRecord(in, 0)
+	if err != nil {
+		writeError(w, code, err.Error())
+		return
+	}
+	slug := slugify(spec.Name)
+	cols := append([]string{"slug", "status", "created_at", "updated_at"}, appFieldOrder...)
+	args := []any{slug, "created", now(), now()}
+	for _, c := range appFieldOrder {
+		args = append(args, rec[c])
+	}
+	res, err := s.DB.Exec(`INSERT INTO apps(`+strings.Join(cols, ",")+`) VALUES(?`+strings.Repeat(",?", len(cols)-1)+`)`, args...)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			writeError(w, 409, "an application with this name already exists")
+			return
+		}
 		writeError(w, 409, err.Error())
 		return
 	}
 	sess, _ := s.session(r)
-	s.auditEvent(sess.Username, "app.create", fmt.Sprint(res), "application configured")
+	s.auditEvent(sess.Username, "app.create", fmt.Sprint(res), "application configured ("+spec.SourceType+")")
 	writeJSON(w, 201, map[string]any{"id": res, "slug": slug})
+}
+
+// appUpdate saves new settings. They take effect on the next deploy, or right
+// away through POST /api/apps/{id}/apply.
+func (s *Server) appUpdate(w http.ResponseWriter, r *http.Request) {
+	id := pathID(r.PathValue("id"))
+	if id == 0 {
+		writeError(w, 400, "invalid app ID")
+		return
+	}
+	existing, err := s.DB.Query(`SELECT slug FROM apps WHERE id=?`, id)
+	if err != nil || len(existing) == 0 {
+		writeError(w, 404, "app not found")
+		return
+	}
+	var in appInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	_, rec, code, err := s.appRecord(in, id)
+	if err != nil {
+		writeError(w, code, err.Error())
+		return
+	}
+	sets := make([]string, 0, len(appFieldOrder)+1)
+	args := make([]any, 0, len(appFieldOrder)+2)
+	for _, c := range appFieldOrder {
+		sets = append(sets, c+"=?")
+		args = append(args, rec[c])
+	}
+	sets = append(sets, "updated_at=?")
+	args = append(args, now(), id)
+	if _, err := s.DB.Exec(`UPDATE apps SET `+strings.Join(sets, ",")+` WHERE id=?`, args...); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			writeError(w, 409, "another application already uses this name")
+			return
+		}
+		writeError(w, 409, err.Error())
+		return
+	}
+	sess, _ := s.session(r)
+	s.auditEvent(sess.Username, "app.update", fmt.Sprint(id), "settings changed")
+	writeJSON(w, 200, map[string]any{"ok": true, "id": id, "slug": str(existing[0]["slug"])})
+}
+
+// appApply restarts the app on its current image with its saved settings
+// (environment, ports, network, volumes, limits) without rebuilding.
+func (s *Server) appApply(w http.ResponseWriter, r *http.Request) {
+	id := pathID(r.PathValue("id"))
+	if id == 0 {
+		writeError(w, 400, "invalid app ID")
+		return
+	}
+	if err := s.Worker.ApplyImage(r.Context(), id, ""); err != nil {
+		writeError(w, 409, err.Error())
+		return
+	}
+	_, _ = s.DB.Exec(`UPDATE apps SET status='running',updated_at=? WHERE id=?`, now(), id)
+	sess, _ := s.session(r)
+	s.auditEvent(sess.Username, "app.apply", fmt.Sprint(id), "settings applied without rebuild")
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 func (s *Server) appDeploy(w http.ResponseWriter, r *http.Request) {
 	id := pathID(r.PathValue("id"))
@@ -790,7 +918,7 @@ func (s *Server) appRollback(w http.ResponseWriter, r *http.Request) {
 		DeploymentID int64 `json:"deployment_id"`
 	}
 	_ = decodeJSON(w, r, &in)
-	rows, e := s.DB.Query(`SELECT slug,host_port,container_port,network_mode,current_image,name FROM apps WHERE id=?`, id)
+	rows, e := s.DB.Query(`SELECT current_image FROM apps WHERE id=?`, id)
 	if e != nil || len(rows) == 0 {
 		writeError(w, 404, "app not found")
 		return
@@ -811,29 +939,9 @@ func (s *Server) appRollback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 409, "no previous successful deployment available")
 		return
 	}
-	slug := str(rows[0]["slug"])
-	home, _ := os.UserHomeDir()
-	qpath := filepath.Join(home, ".config", "containers", "systemd", "podploy-app-"+slug+".container")
-	envpath := filepath.Join(s.Cfg.DataDir, "apps", slug, "app.env")
-	portLine := fmt.Sprintf("PublishPort=127.0.0.1:%d:%d\n", iv(rows[0]["host_port"]), iv(rows[0]["container_port"]))
-	if str(rows[0]["network_mode"]) == "host" {
-		portLine = "Network=host\n"
-	}
-	q := fmt.Sprintf("[Unit]\nDescription=Podploy application rollback %s\nAfter=network-online.target\n\n[Container]\nImage=%s\nContainerName=podploy-app-%s\n%sEnvironmentFile=%s\n\n[Service]\nRestart=always\nTimeoutStartSec=900\n\n[Install]\nWantedBy=default.target\n", str(rows[0]["name"]), target, slug, portLine, envpath)
-	if e = os.MkdirAll(filepath.Dir(qpath), 0700); e != nil {
-		writeError(w, 500, e.Error())
+	if e = s.Worker.ApplyImage(r.Context(), id, target); e != nil {
+		writeError(w, 502, e.Error())
 		return
-	}
-	if e = os.WriteFile(qpath, []byte(q), 0600); e != nil {
-		writeError(w, 500, e.Error())
-		return
-	}
-	for _, args := range [][]string{{"--user", "daemon-reload"}, {"--user", "restart", "podploy-app-" + slug + ".service"}} {
-		out, err := exec.CommandContext(r.Context(), s.Cfg.SystemctlBinary, args...).CombinedOutput()
-		if err != nil {
-			writeError(w, 502, err.Error()+" "+string(out))
-			return
-		}
 	}
 	old := str(rows[0]["current_image"])
 	_, _ = s.DB.Exec(`UPDATE apps SET current_image=?,status='running',updated_at=? WHERE id=?`, target, now(), id)
@@ -1230,20 +1338,6 @@ func branchNameOK(v string) bool {
 func validHTTPRepo(v string) bool {
 	u, e := url.Parse(v)
 	return e == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil && u.Fragment == "" && u.RawQuery == ""
-}
-func formatEnv(m map[string]string) (string, error) {
-	var b strings.Builder
-	for k, v := range m {
-		if !regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`).MatchString(k) {
-			return "", fmt.Errorf("invalid environment variable name: %s", k)
-		}
-		if strings.ContainsAny(v, "\x00\r\n") {
-			return "", fmt.Errorf("environment value %s must not contain NUL or newline", k)
-		}
-		escaped := strings.NewReplacer("\\", "\\\\", "\"", "\\\"").Replace(v)
-		fmt.Fprintf(&b, "%s=\"%s\"\n", k, escaped)
-	}
-	return b.String(), nil
 }
 func basic(u, p string) string  { return base64Std(u + ":" + p) }
 func base64Std(v string) string { return base64.StdEncoding.EncodeToString([]byte(v)) }

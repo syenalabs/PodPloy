@@ -97,6 +97,8 @@ func (s *Server) routes() {
 	m.Handle("GET /api/apps", s.auth(http.HandlerFunc(s.apps)))
 	m.Handle("POST /api/apps", s.auth(http.HandlerFunc(s.appCreate)))
 	m.Handle("GET /api/apps/{id}", s.auth(http.HandlerFunc(s.appGet)))
+	m.Handle("PUT /api/apps/{id}", s.auth(http.HandlerFunc(s.appUpdate)))
+	m.Handle("POST /api/apps/{id}/apply", s.auth(http.HandlerFunc(s.appApply)))
 	m.Handle("POST /api/apps/{id}/deploy", s.auth(http.HandlerFunc(s.appDeploy)))
 	m.Handle("POST /api/apps/{id}/schedule", s.auth(http.HandlerFunc(s.appSchedule)))
 	m.Handle("POST /api/apps/{id}/actions", s.auth(http.HandlerFunc(s.appAction)))

@@ -16,7 +16,6 @@ import (
 	"github.com/syenalabs/podploy/internal/config"
 	"github.com/syenalabs/podploy/internal/gitauth"
 	"github.com/syenalabs/podploy/internal/podman"
-	"github.com/syenalabs/podploy/internal/security"
 	"github.com/syenalabs/podploy/internal/store"
 )
 
@@ -120,55 +119,76 @@ func (w *Worker) run(parent context.Context, deploymentID int64) {
 	ctx, cancel := context.WithTimeout(parent, time.Duration(w.Cfg.MaxBuildMinutes)*time.Minute)
 	defer cancel()
 	_, _ = w.DB.Exec(`UPDATE deployments SET status='running', started_at=? WHERE id=?`, now(), deploymentID)
-	rows, err := w.DB.Query(`SELECT d.id,d.app_id,d.commit_sha,a.name,a.slug,a.repo_id,a.branch,a.dockerfile,a.container_port,a.host_port,a.network_mode,a.health_path,a.domain,a.env_enc,a.current_image,r.provider,r.clone_url,r.username,r.token_enc FROM deployments d JOIN apps a ON a.id=d.app_id JOIN repositories r ON r.id=a.repo_id WHERE d.id=?`, deploymentID)
+	rows, err := w.DB.Query(`SELECT app_id FROM deployments WHERE id=?`, deploymentID)
 	if err != nil || len(rows) == 0 {
-		w.finish(deploymentID, "failed", "deployment or linked app/repository not found: "+fmt.Sprint(err))
+		w.finish(deploymentID, "failed", "deployment not found: "+fmt.Sprint(err))
 		return
 	}
-	r := rows[0]
-	appID := intVal(r["app_id"])
-	appName := strVal(r["name"])
-	slug := strVal(r["slug"])
-	branch := strVal(r["branch"])
-	dockerfile := strVal(r["dockerfile"])
-	containerPort := int(intVal(r["container_port"]))
-	hostPort := int(intVal(r["host_port"]))
-	networkMode := strVal(r["network_mode"])
-	healthPath := strVal(r["health_path"])
-	domain := strVal(r["domain"])
-	previousImage := strVal(r["current_image"])
-	cloneURL := strVal(r["clone_url"])
+	spec, err := LoadSpec(w.DB, w.Key, intVal(rows[0]["app_id"]))
+	if err != nil {
+		w.finish(deploymentID, "failed", "load application settings: "+err.Error())
+		return
+	}
+	if err := spec.Normalize(); err != nil {
+		w.finish(deploymentID, "failed", "application settings: "+err.Error())
+		return
+	}
+	log := func(s string) { w.appendLog(deploymentID, s) }
+	var image, commit string
+	if spec.SourceType == SourceImage {
+		image, commit, err = w.pullImage(ctx, spec, log)
+	} else {
+		image, commit, err = w.buildFromGit(ctx, spec, log)
+	}
+	if err != nil {
+		w.finish(deploymentID, "failed", err.Error())
+		return
+	}
+	if err := w.applyImage(ctx, spec, image, log); err != nil {
+		w.finish(deploymentID, "failed", err.Error())
+		return
+	}
+	_, _ = w.DB.Exec(`UPDATE apps SET current_image=?, status='running', updated_at=? WHERE id=?`, image, now(), spec.ID)
+	_, _ = w.DB.Exec(`UPDATE deployments SET status='success', commit_sha=?, image_tag=?, previous_image=?, finished_at=? WHERE id=?`, commit, image, spec.CurrentImage, now(), deploymentID)
+	w.appendLog(deploymentID, "==> Deployment completed successfully")
+	if w.OnEvent != nil {
+		w.OnEvent("deployment.status", map[string]any{"deployment_id": deploymentID, "status": "success", "app": spec.Name})
+	}
+	if w.Notify != nil {
+		w.Notify(fmt.Sprintf("Podploy: %s deployed successfully (%s)", spec.Name, commit))
+	}
+}
+
+// buildFromGit clones the app's repository and builds its Dockerfile.
+// It returns the local image tag and the short commit it was built from.
+func (w *Worker) buildFromGit(ctx context.Context, spec AppSpec, log func(string)) (string, string, error) {
+	repo, err := w.DB.Query(`SELECT clone_url FROM repositories WHERE id=?`, spec.RepoID)
+	if err != nil || len(repo) == 0 {
+		return "", "", fmt.Errorf("linked repository not found")
+	}
+	cloneURL := strVal(repo[0]["clone_url"])
 	if w.Git == nil {
 		w.Git = gitauth.New(w.DB, w.Key)
 	}
-	username, token, err := w.Git.RepoCredentials(ctx, intVal(r["repo_id"]))
+	username, token, err := w.Git.RepoCredentials(ctx, spec.RepoID)
 	if err != nil {
-		w.finish(deploymentID, "failed", "repository credentials: "+err.Error())
-		return
-	}
-	if branch == "" || !validBranch(branch) {
-		w.finish(deploymentID, "failed", "invalid branch name")
-		return
+		return "", "", fmt.Errorf("repository credentials: %w", err)
 	}
 	if !validRepoURL(cloneURL) {
-		w.finish(deploymentID, "failed", "repository URL must use HTTP or HTTPS; SSH and local paths are not enabled")
-		return
+		return "", "", fmt.Errorf("repository URL must use HTTP or HTTPS; SSH and local paths are not enabled")
 	}
 	workRoot := filepath.Join(w.Cfg.DataDir, "work")
 	if err := os.MkdirAll(workRoot, 0700); err != nil {
-		w.finish(deploymentID, "failed", "create work directory: "+err.Error())
-		return
+		return "", "", fmt.Errorf("create work directory: %w", err)
 	}
-	workDir, err := os.MkdirTemp(workRoot, slug+"-")
+	workDir, err := os.MkdirTemp(workRoot, spec.Slug+"-")
 	if err != nil {
-		w.finish(deploymentID, "failed", "create build workspace: "+err.Error())
-		return
+		return "", "", fmt.Errorf("create build workspace: %w", err)
 	}
 	defer os.RemoveAll(workDir)
 	cloneDir := filepath.Join(workDir, "src")
-	log := func(s string) { w.appendLog(deploymentID, s) }
-	log("==> Cloning repository " + cloneURL + " [branch " + branch + "]")
-	cmd := exec.CommandContext(ctx, w.Cfg.GitBinary, "clone", "--depth", "1", "--single-branch", "--branch", branch, cloneURL, cloneDir)
+	log("==> Cloning repository " + cloneURL + " [branch " + spec.Branch + "]")
+	cmd := exec.CommandContext(ctx, w.Cfg.GitBinary, "clone", "--depth", "1", "--single-branch", "--branch", spec.Branch, cloneURL, cloneDir)
 	if token != "" {
 		auth := base64.StdEncoding.EncodeToString([]byte(username + ":" + token))
 		cmd.Env = append(os.Environ(), "GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=http.extraheader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+auth, "GIT_CONFIG_KEY_1=http.followRedirects", "GIT_CONFIG_VALUE_1=false", "GIT_TERMINAL_PROMPT=0")
@@ -180,28 +200,16 @@ func (w *Worker) run(parent context.Context, deploymentID int64) {
 		log(strings.TrimSpace(string(out)))
 	}
 	if err != nil {
-		w.finish(deploymentID, "failed", "git clone failed: "+err.Error())
-		return
+		return "", "", fmt.Errorf("git clone failed: %w", err)
 	}
-	if dockerfile == "" {
-		dockerfile = "Dockerfile"
-	}
-	cleanDockerfile := filepath.Clean(dockerfile)
-	if cleanDockerfile == "." || strings.HasPrefix(cleanDockerfile, "..") || filepath.IsAbs(cleanDockerfile) {
-		w.finish(deploymentID, "failed", "Dockerfile path must remain inside the repository")
-		return
-	}
-	dockerfilePath, err := filepath.EvalSymlinks(filepath.Join(cloneDir, cleanDockerfile))
+	dockerfile, err := resolveInside(cloneDir, spec.Dockerfile)
 	if err != nil {
-		w.finish(deploymentID, "failed", "Dockerfile not found or invalid: "+cleanDockerfile)
-		return
+		return "", "", fmt.Errorf("Dockerfile %s: %w", spec.Dockerfile, err)
 	}
-	relDockerfile, err := filepath.Rel(cloneDir, dockerfilePath)
-	if err != nil || relDockerfile == ".." || strings.HasPrefix(relDockerfile, ".."+string(filepath.Separator)) {
-		w.finish(deploymentID, "failed", "Dockerfile symlink must resolve inside the repository")
-		return
+	contextDir, err := resolveInside(cloneDir, spec.BuildContext)
+	if err != nil {
+		return "", "", fmt.Errorf("build context %s: %w", spec.BuildContext, err)
 	}
-	cleanDockerfile = relDockerfile
 	commitOut, _ := exec.CommandContext(ctx, w.Cfg.GitBinary, "-C", cloneDir, "rev-parse", "HEAD").Output()
 	commit := strings.TrimSpace(string(commitOut))
 	if len(commit) > 12 {
@@ -210,72 +218,141 @@ func (w *Worker) run(parent context.Context, deploymentID int64) {
 	if commit == "" {
 		commit = fmt.Sprintf("build-%d", time.Now().Unix())
 	}
-	image := fmt.Sprintf("localhost/podploy-%s:%s", slug, commit)
-	log("==> Building image " + image)
-	buildOut, buildErr := w.Podman.RunWithEnv(ctx, time.Duration(w.Cfg.MaxBuildMinutes)*time.Minute, []string{"REGISTRY_AUTH_FILE=" + filepath.Join(w.Cfg.DataDir, "containers-auth.json")}, "build", "--pull=missing", "--file", cleanDockerfile, "--tag", image, cloneDir)
+	image := fmt.Sprintf("localhost/podploy-%s:%s", spec.Slug, commit)
+	log("==> Building image " + image + " from " + spec.Dockerfile + " (context " + spec.BuildContext + ")")
+	args := append([]string{"build", "--pull=missing", "--file", filepath.Join(cloneDir, dockerfile), "--tag", image}, spec.BuildArgFlags()...)
+	args = append(args, filepath.Join(cloneDir, contextDir))
+	buildOut, buildErr := w.Podman.RunWithEnv(ctx, time.Duration(w.Cfg.MaxBuildMinutes)*time.Minute, []string{"REGISTRY_AUTH_FILE=" + w.authFile()}, args...)
 	if strings.TrimSpace(buildOut) != "" {
 		log(strings.TrimSpace(buildOut))
 	}
 	if buildErr != nil {
-		w.finish(deploymentID, "failed", "image build failed: "+buildErr.Error())
-		return
+		return "", "", fmt.Errorf("image build failed: %w", buildErr)
 	}
-	if err := w.writeEnvFile(slug, strVal(r["env_enc"])); err != nil {
-		w.finish(deploymentID, "failed", "write application environment: "+err.Error())
-		return
+	return image, commit, nil
+}
+
+// pullImage pulls a registry image and pins it under a local tag named after
+// its image ID, so rollback can return to exactly this image later even if the
+// registry tag (such as :latest) moves.
+func (w *Worker) pullImage(ctx context.Context, spec AppSpec, log func(string)) (string, string, error) {
+	env := []string{"REGISTRY_AUTH_FILE=" + w.authFile()}
+	log("==> Pulling image " + spec.Image)
+	out, err := w.Podman.RunWithEnv(ctx, 30*time.Minute, env, "pull", spec.Image)
+	if strings.TrimSpace(out) != "" {
+		log(strings.TrimSpace(out))
 	}
-	quadletPath := w.quadletPath(slug)
+	if err != nil {
+		return "", "", fmt.Errorf("image pull failed: %w", err)
+	}
+	idOut, err := w.Podman.RunWithEnv(ctx, time.Minute, env, "image", "inspect", "--format", "{{.Id}}", spec.Image)
+	id := strings.TrimPrefix(strings.TrimSpace(idOut), "sha256:")
+	if err != nil || len(id) < 12 {
+		return "", "", fmt.Errorf("inspect pulled image: %v %s", err, strings.TrimSpace(idOut))
+	}
+	id = id[:12]
+	pinned := fmt.Sprintf("localhost/podploy-%s:img-%s", spec.Slug, id)
+	if out, err := w.Podman.RunWithEnv(ctx, time.Minute, env, "tag", spec.Image, pinned); err != nil {
+		return "", "", fmt.Errorf("tag image: %v %s", err, strings.TrimSpace(out))
+	}
+	log("==> Pinned " + spec.Image + " as " + pinned)
+	return pinned, id, nil
+}
+
+// ApplyImage writes the app's environment file and Quadlet for image and
+// restarts the service, restoring the previous Quadlet if it fails. Rollback
+// and "apply settings" use it without rebuilding.
+func (w *Worker) ApplyImage(ctx context.Context, appID int64, image string) error {
+	spec, err := LoadSpec(w.DB, w.Key, appID)
+	if err != nil {
+		return err
+	}
+	if err := spec.Normalize(); err != nil {
+		return err
+	}
+	if image == "" {
+		image = spec.CurrentImage
+	}
+	if image == "" {
+		return fmt.Errorf("this application has not been deployed yet; deploy it first")
+	}
+	return w.applyImage(ctx, spec, image, func(string) {})
+}
+
+func (w *Worker) applyImage(ctx context.Context, spec AppSpec, image string, log func(string)) error {
+	if err := w.writeEnvFile(spec.Slug, spec.Env); err != nil {
+		return fmt.Errorf("write application environment: %w", err)
+	}
+	quadletPath := w.quadletPath(spec.Slug)
 	if err := os.MkdirAll(filepath.Dir(quadletPath), 0700); err != nil {
-		w.finish(deploymentID, "failed", err.Error())
-		return
+		return err
+	}
+	for _, v := range spec.Volumes {
+		if src := strings.SplitN(v, ":", 2)[0]; strings.HasPrefix(src, "/") {
+			if err := os.MkdirAll(src, 0750); err != nil {
+				log("WARNING: could not create host directory " + src + ": " + err.Error())
+			}
+		}
 	}
 	oldBytes, _ := os.ReadFile(quadletPath)
-	content := w.appQuadlet(slug, appName, image, hostPort, containerPort, networkMode)
+	content := spec.Quadlet(image, w.envFilePath(spec.Slug))
 	if err := os.WriteFile(quadletPath, []byte(content), 0600); err != nil {
-		w.finish(deploymentID, "failed", "write Quadlet: "+err.Error())
-		return
+		return fmt.Errorf("write Quadlet: %w", err)
 	}
 	log("==> Applying rootless systemd Quadlet")
-	if _, err := exec.CommandContext(ctx, w.Cfg.SystemctlBinary, "--user", "daemon-reload").CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, w.Cfg.SystemctlBinary, "--user", "daemon-reload").CombinedOutput(); err != nil {
 		w.restoreQuadlet(quadletPath, oldBytes)
-		w.finish(deploymentID, "failed", "systemd daemon-reload failed: "+err.Error())
-		return
+		return fmt.Errorf("systemd daemon-reload failed: %v %s", err, strings.TrimSpace(string(out)))
 	}
-	unit := "podploy-app-" + slug + ".service"
+	unit := "podploy-app-" + spec.Slug + ".service"
+	restorePrevious := func() {
+		w.restoreQuadlet(quadletPath, oldBytes)
+		_, _ = exec.CommandContext(ctx, w.Cfg.SystemctlBinary, "--user", "daemon-reload").CombinedOutput()
+		if len(oldBytes) > 0 {
+			_, _ = exec.CommandContext(ctx, w.Cfg.SystemctlBinary, "--user", "restart", unit).CombinedOutput()
+		}
+	}
 	startOut, startErr := exec.CommandContext(ctx, w.Cfg.SystemctlBinary, "--user", "restart", unit).CombinedOutput()
 	if len(startOut) > 0 {
 		log(strings.TrimSpace(string(startOut)))
 	}
 	if startErr != nil {
-		w.restoreQuadlet(quadletPath, oldBytes)
-		_, _ = exec.CommandContext(ctx, w.Cfg.SystemctlBinary, "--user", "daemon-reload").CombinedOutput()
-		if previousImage != "" {
-			_, _ = exec.CommandContext(ctx, w.Cfg.SystemctlBinary, "--user", "restart", unit).CombinedOutput()
-		}
-		w.finish(deploymentID, "failed", "application service failed to start: "+startErr.Error())
-		return
+		restorePrevious()
+		return fmt.Errorf("application service failed to start: %w", startErr)
 	}
-	if healthPath != "" {
-		if !strings.HasPrefix(healthPath, "/") {
-			healthPath = "/" + healthPath
-		}
-		if !w.waitHealthy(ctx, hostPort, healthPath, 45*time.Second) {
-			w.restoreQuadlet(quadletPath, oldBytes)
-			_, _ = exec.CommandContext(ctx, w.Cfg.SystemctlBinary, "--user", "daemon-reload").CombinedOutput()
-			if previousImage != "" {
-				_, _ = exec.CommandContext(ctx, w.Cfg.SystemctlBinary, "--user", "restart", unit).CombinedOutput()
-			}
-			w.finish(deploymentID, "failed", "health check failed; previous Quadlet restored where available")
-			return
+	if spec.HealthPath != "" {
+		if !w.waitHealthy(ctx, spec.HostPort, spec.HealthPath, 45*time.Second) {
+			restorePrevious()
+			return fmt.Errorf("health check failed; previous Quadlet restored where available")
 		}
 	}
-	_, _ = w.DB.Exec(`UPDATE apps SET current_image=?, status='running', updated_at=? WHERE id=?`, image, now(), appID)
-	_, _ = w.DB.Exec(`UPDATE deployments SET status='success', commit_sha=?, image_tag=?, previous_image=?, finished_at=? WHERE id=?`, commit, image, previousImage, now(), deploymentID)
-	w.appendLog(deploymentID, "==> Deployment completed successfully")
-	_ = domain
-	if w.Notify != nil {
-		w.Notify(fmt.Sprintf("Podploy: %s deployed successfully (%s)", appName, commit))
+	return nil
+}
+
+// resolveInside resolves rel (following symlinks) and requires the result to
+// stay inside root. It returns the path relative to root.
+func resolveInside(root, rel string) (string, error) {
+	if !insideRepo(rel) {
+		return "", fmt.Errorf("must be a relative path inside the repository")
 	}
+	real, err := filepath.EvalSymlinks(filepath.Join(root, filepath.Clean(rel)))
+	if err != nil {
+		return "", fmt.Errorf("not found in the repository")
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	out, err := filepath.Rel(realRoot, real)
+	if err != nil || out == ".." || strings.HasPrefix(out, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("must resolve inside the repository")
+	}
+	return out, nil
+}
+
+func (w *Worker) authFile() string { return filepath.Join(w.Cfg.DataDir, "containers-auth.json") }
+func (w *Worker) envFilePath(slug string) string {
+	return filepath.Join(w.Cfg.DataDir, "apps", slug, "app.env")
 }
 
 func (w *Worker) appendLog(id int64, line string) {
@@ -294,31 +371,16 @@ func (w *Worker) finish(id int64, status, message string) {
 		w.Notify("Podploy deployment " + status + ": " + message)
 	}
 }
-func (w *Worker) writeEnvFile(slug, encrypted string) error {
-	env := ""
-	if encrypted != "" {
-		v, err := security.Decrypt(w.Key, encrypted)
-		if err != nil {
-			return err
-		}
-		env = v
+func (w *Worker) writeEnvFile(slug string, env map[string]string) error {
+	text, err := FormatEnvFile(env)
+	if err != nil {
+		return err
 	}
 	dir := filepath.Join(w.Cfg.DataDir, "apps", slug)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "app.env"), []byte(env), 0600)
-}
-func (w *Worker) appQuadlet(slug, name, image string, hostPort, containerPort int, networkMode string) string {
-	if len(name) > 80 {
-		name = name[:80]
-	}
-	envFile := filepath.Join(w.Cfg.DataDir, "apps", slug, "app.env")
-	portLine := fmt.Sprintf("PublishPort=127.0.0.1:%d:%d\n", hostPort, containerPort)
-	if networkMode == "host" {
-		portLine = "Network=host\n"
-	}
-	return fmt.Sprintf("[Unit]\nDescription=Podploy application %s\nAfter=network-online.target\nWants=network-online.target\n\n[Container]\nImage=%s\nContainerName=podploy-app-%s\n%sEnvironmentFile=%s\n\n[Service]\nRestart=always\nTimeoutStartSec=900\n\n[Install]\nWantedBy=default.target\n", name, image, slug, portLine, envFile)
+	return os.WriteFile(filepath.Join(dir, "app.env"), []byte(text), 0600)
 }
 func (w *Worker) quadletPath(slug string) string {
 	home, _ := os.UserHomeDir()

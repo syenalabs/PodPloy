@@ -33,12 +33,12 @@
     <header class="topbar"><div><div class="eyebrow">SYENALABS / PODPLOY</div><h1 id="page-title">Overview</h1></div><div class="top-actions"><span class="server-chip"><span class="pulse"></span><span id="server-name">connecting</span></span><button class="icon-btn" id="refresh" title="Refresh">↻</button><button class="user-chip" id="user-chip">A</button><button class="btn ghost small" id="logout">Sign out</button></div></header>
     <div id="toast" class="toast hidden"></div>
     <section id="view-overview" class="view active">
-      <div class="welcome-row"><div><h2>Deployment overview</h2><p>Control your applications, containers and delivery pipeline from one place.</p></div><button class="btn primary" data-goto="apps">＋ New application</button></div>
+      <div class="welcome-row"><div><h2>Deployment overview</h2><p>Control your applications, containers and delivery pipeline from one place.</p></div><button class="btn primary" type="button" data-new-app>＋ New application</button></div>
       <div class="stat-grid" id="stat-grid"><div class="stat-card skeleton"></div><div class="stat-card skeleton"></div><div class="stat-card skeleton"></div><div class="stat-card skeleton"></div></div>
       <div class="two-col"><div class="panel"><div class="panel-head"><div><h3>Runtime status</h3><p>Host and Podman availability</p></div><span class="status-pill neutral" id="runtime-status">Checking</span></div><div id="runtime-body" class="runtime-body">Loading runtime information…</div></div><div class="panel"><div class="panel-head"><div><h3>Host resources</h3><p>Current machine utilization</p></div><span class="tag">LIVE SNAPSHOT</span></div><div id="resource-body" class="resource-body">Loading metrics…</div></div></div>
       <div class="panel"><div class="panel-head"><div><h3>Recent deployments</h3><p>Latest release activity</p></div><button class="btn ghost small" data-goto="deployments">View all</button></div><div id="recent-deployments" class="table-wrap"></div></div>
     </section>
-    <section id="view-apps" class="view"><div class="section-head"><div><h2>Applications</h2><p>Git-backed services deployed as rootless Podman Quadlets.</p></div></div><div class="panel"><div class="panel-head"><h3>Create application</h3><span class="tag">NATIVE CI/CD</span></div><form id="app-form" class="form-grid"><label>Application name<input name="name" required placeholder="my-api"></label><label>Git repository<select name="repo_id" id="app-repo" required><option value="">Add a Git source first</option></select></label><label>Branch<input name="branch" value="main" required></label><label>Dockerfile path<input name="dockerfile" value="Dockerfile"></label><label>Container port<input name="container_port" type="number" min="1" max="65535" value="8000" required></label><label>Host port<input name="host_port" type="number" min="1024" max="65535" value="20080" required></label><label>Network mode<select name="network_mode"><option value="bridge">Bridge (isolated, recommended)</option><option value="host">Host (direct LAN device access)</option></select></label><label>Health path (optional)<input name="health_path" placeholder="/health"></label><label>Public hostname (optional)<input name="domain" placeholder="api.example.com"></label><label class="check"><input type="checkbox" name="auto_deploy" checked> Deploy automatically on Git push</label><label class="check"><input type="checkbox" name="require_approval"> Require manual approval</label><label class="wide">Environment variables (one KEY=VALUE per line)<textarea name="env" rows="3" placeholder="APP_ENV=production&#10;LOG_LEVEL=info"></textarea></label><div class="wide form-actions"><button class="btn primary">Create application</button></div></form></div><div class="panel"><div class="panel-head"><h3>Configured applications</h3><button class="btn ghost small" data-refresh="apps">Refresh</button></div><div id="apps-table" class="table-wrap"></div></div></section>
+    <section id="view-apps" class="view"><div class="section-head"><div><h2>Applications</h2><p>Build from a Git repository with a Dockerfile, or run a prebuilt Docker image, as rootless Podman Quadlets.</p></div><button class="btn primary" type="button" data-new-app>＋ New application</button></div><div class="panel"><div class="panel-head"><h3>Configured applications</h3><button class="btn ghost small" data-refresh="apps">Refresh</button></div><div id="apps-table" class="table-wrap"></div></div></section>
     <section id="view-containers" class="view"><div class="section-head"><div><h2>Containers</h2><p>Inspect and control containers on this Podman host.</p></div><button class="btn ghost" data-refresh="containers">Refresh</button></div><div class="panel"><div id="containers-table" class="table-wrap"></div></div></section>
     <section id="view-deployments" class="view"><div class="section-head"><div><h2>Deployments</h2><p>Build output, release history, approvals and rollback points.</p></div><button class="btn ghost" data-refresh="deployments">Refresh</button></div><div class="panel"><div id="deployments-table" class="table-wrap"></div></div></section>
     <section id="view-repositories" class="view"><div class="section-head"><div><h2>Git sources</h2><p>Connect GitHub or Gitea once, then import repositories without copying tokens.</p></div></div>
@@ -67,6 +67,42 @@
   </main>
 </div>
 <dialog id="logs-dialog"><div class="dialog-head"><div><span class="eyebrow">CONTAINER OUTPUT</span><h3 id="logs-title">Logs</h3></div><button class="icon-btn" data-close>×</button></div><pre id="logs-body" class="terminal-output"></pre></dialog>
+<dialog id="app-dialog"><div class="dialog-head"><div><span class="eyebrow" id="app-dialog-eyebrow">NEW APPLICATION</span><h3 id="app-dialog-title">Create application</h3></div><button class="icon-btn" type="button" data-close-app>×</button></div>
+<form id="app-form" class="form-grid"><input type="hidden" name="id">
+<h4 class="form-section wide">Source</h4>
+<label>Application name<input name="name" required maxlength="80" placeholder="my-api"></label>
+<label>Deploy from<select name="source_type" id="app-source"><option value="git">Git repository (build Dockerfile)</option><option value="image">Docker image from a registry</option></select></label>
+<label data-source="git">Git repository<select name="repo_id" id="app-repo"><option value="">Add a Git source first</option></select></label>
+<label data-source="git">Branch<input name="branch" value="main"></label>
+<label data-source="git">Dockerfile path<input name="dockerfile" value="Dockerfile" placeholder="Dockerfile"></label>
+<label data-source="git">Build context (folder in the repo)<input name="build_context" value="." placeholder="."></label>
+<label data-source="git" class="wide">Build arguments (one KEY=VALUE per line, passed as --build-arg)<textarea name="build_args" rows="2" placeholder="NODE_VERSION=22"></textarea></label>
+<p data-source="git" class="hint wide hidden" id="app-no-repo">No Git repositories yet. <a href="#repositories" data-goto="repositories">Connect GitHub or Gitea</a> first, then come back.</p>
+<label data-source="image" class="wide">Image<input name="image" placeholder="nginx:1.27 or ghcr.io/org/app:latest"></label>
+<p data-source="image" class="hint wide">Private registry? Log in under <a href="#registries" data-goto="registries">Registries</a> first. Each deploy pulls the image again, so “Deploy” updates a moving tag such as :latest.</p>
+<h4 class="form-section wide">Network &amp; ports</h4>
+<label>Container port (what the app listens on)<input name="container_port" type="number" min="1" max="65535" value="8000" required></label>
+<label>Host port<input name="host_port" type="number" min="1024" max="65535" value="20080" required></label>
+<label>Network<select name="network" id="app-network"></select></label>
+<label>Publish ports on<select name="publish_address"><option value="127.0.0.1">This server only (127.0.0.1, for domains via Caddy/Tunnel)</option><option value="0.0.0.0">All interfaces (0.0.0.0, reachable on LAN / public IP)</option></select></label>
+<label class="wide">Extra ports (one HOST:CONTAINER per line, add /udp if needed)<textarea name="ports" rows="2" placeholder="8443:443&#10;5353:53/udp"></textarea></label>
+<label>Public hostname (optional)<input name="domain" placeholder="api.example.com"></label>
+<label>Health check path (optional)<input name="health_path" placeholder="/health"></label>
+<p class="hint wide" id="app-network-hint">Default bridge isolates the app. Pick a network you created under <a href="#networks" data-goto="networks">Networks</a> to let apps reach each other by container name (podploy-app-&lt;name&gt;). Host shares the server's network; host and container port must match.</p>
+<h4 class="form-section wide">Environment variables</h4>
+<label class="wide">One KEY=VALUE per line. You can paste a .env file; comments and quotes are handled.<textarea name="env" rows="5" placeholder="DATABASE_URL=postgres://db:5432/app&#10;APP_ENV=production"></textarea></label>
+<h4 class="form-section wide">Storage &amp; runtime</h4>
+<label class="wide">Volumes (one per line: volume-name:/container/path or /host/path:/container/path, add :ro for read-only)<textarea name="volumes" rows="2" placeholder="app-data:/app/data&#10;/srv/uploads:/uploads:ro"></textarea></label>
+<label>Restart policy<select name="restart_policy"><option value="always">Always</option><option value="on-failure">On failure</option><option value="no">Never</option></select></label>
+<label>Start command override (optional)<input name="command" placeholder="Leave empty to use the image's CMD"></label>
+<label>Memory limit (optional)<input name="memory_limit" placeholder="512m, 2g"></label>
+<label>CPU limit (optional)<input name="cpu_limit" placeholder="0.5, 2"></label>
+<h4 class="form-section wide">Deploy behaviour</h4>
+<label class="check" data-source="git"><input type="checkbox" name="auto_deploy" checked> Deploy automatically on Git push</label>
+<label class="check"><input type="checkbox" name="require_approval"> Require manual approval</label>
+<div class="wide notice hidden" id="app-current"></div>
+<div class="wide form-actions"><button type="button" class="btn ghost" data-close-app>Cancel</button><span class="spacer"></span><button class="btn ghost hidden" value="apply" id="app-save-apply" title="Restart on the current image with these settings, without rebuilding">Save &amp; restart</button><button class="btn ghost" value="save" id="app-save">Save</button><button class="btn primary" value="deploy" id="app-save-deploy">Save &amp; deploy</button></div>
+</form></dialog>
 <dialog id="schedule-dialog"><div class="dialog-head"><div><span class="eyebrow">NATIVE SCHEDULER</span><h3>Schedule deployment</h3></div><button class="icon-btn" type="button" data-close-schedule>×</button></div><form id="schedule-form" class="form-grid"><input type="hidden" name="app_id"><label class="wide">Run at (your local time)<input type="datetime-local" name="run_at" required></label><div class="wide form-actions"><button type="button" class="btn ghost" data-close-schedule>Cancel</button><button class="btn primary">Schedule deployment</button></div></form></dialog>
 <script src="/static/app.js" defer></script>
 </body></html>
