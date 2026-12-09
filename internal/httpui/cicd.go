@@ -13,6 +13,7 @@ import (
 
 	"github.com/syenalabs/podploy/internal/deploy"
 	"github.com/syenalabs/podploy/internal/edge"
+	"github.com/syenalabs/podploy/internal/notify"
 	"github.com/syenalabs/podploy/internal/security"
 )
 
@@ -430,4 +431,40 @@ func (s *Server) syncEdge(ctx context.Context) {
 	if err := s.Edge.SyncRoutes(ctx, admin, routes); err != nil {
 		s.auditEvent("system", "edge.sync", "caddy", "route update failed: "+err.Error())
 	}
+}
+
+func (s *Server) notifyWebhookSave(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		URL string `json:"url"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	in.URL = strings.TrimSpace(in.URL)
+	if in.URL != "" && !notify.ValidWebhookURL(in.URL) {
+		writeError(w, 400, "the webhook URL must start with https://")
+		return
+	}
+	if err := s.setSetting("notify_webhook_url", in.URL); err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	sess, _ := s.session(r)
+	s.auditEvent(sess.Username, "settings.webhook", "notifications", map[bool]string{true: "chat webhook removed", false: "chat webhook saved"}[in.URL == ""])
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) notifyWebhookTest(w http.ResponseWriter, r *http.Request) {
+	u, _ := s.getSetting("notify_webhook_url")
+	if u == "" {
+		writeError(w, 400, "save a webhook URL first")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	if err := (notify.Webhook{URL: u}).Send(ctx, "PodPloy notification test: deployments will be reported here."); err != nil {
+		writeError(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }

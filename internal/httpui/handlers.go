@@ -1075,7 +1075,8 @@ func (s *Server) settingsGet(w http.ResponseWriter, r *http.Request) {
 	smtpHost, _ := s.getSetting("smtp_host")
 	smtpTo, _ := s.getSetting("smtp_to")
 	smtpPass, _ := s.getSetting("smtp_password")
-	writeJSON(w, 200, map[string]any{"admin_domain": admin, "cloudflare_tunnel_configured": tunnel != "", "telegram_configured": bot != "" && chat != "", "telegram_chat_id": chat, "email_configured": smtpHost != "" && smtpTo != "" && smtpPass != "", "smtp_host": smtpHost, "smtp_to": smtpTo, "listen_addr": s.Cfg.ListenAddr, "data_dir": s.Cfg.DataDir, "podman_rootless": true, "single_node": true})
+	hook, _ := s.getSetting("notify_webhook_url")
+	writeJSON(w, 200, map[string]any{"admin_domain": admin, "cloudflare_tunnel_configured": tunnel != "", "telegram_configured": bot != "" && chat != "", "telegram_chat_id": chat, "email_configured": smtpHost != "" && smtpTo != "" && smtpPass != "", "smtp_host": smtpHost, "smtp_to": smtpTo, "chat_webhook_configured": hook != "", "listen_addr": s.Cfg.ListenAddr, "data_dir": s.Cfg.DataDir, "podman_rootless": true, "single_node": true})
 }
 func (s *Server) telegramSave(w http.ResponseWriter, r *http.Request) {
 	var in struct {

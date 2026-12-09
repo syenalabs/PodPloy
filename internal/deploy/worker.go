@@ -372,12 +372,27 @@ func (w *Worker) buildFromGit(ctx context.Context, deploymentID int64, spec AppS
 			return "", commit, err
 		}
 		log("==> Static site: serving " + spec.BuildContext + " with Caddy on port " + fmt.Sprint(spec.ContainerPort))
-	} else {
-		dockerfile, err := resolveInside(cloneDir, spec.Dockerfile)
-		if err != nil {
-			return "", commit, fmt.Errorf("Dockerfile %s: %w. Check the Dockerfile path in the app settings, or choose the static site build type", spec.Dockerfile, err)
-		}
+	} else if dockerfile, derr := resolveInside(cloneDir, spec.Dockerfile); derr == nil {
 		dockerfilePath = filepath.Join(cloneDir, dockerfile)
+		if spec.BuildType == BuildAuto {
+			log("==> Using " + spec.Dockerfile + " from the repository")
+		}
+	} else if spec.BuildType == BuildAuto {
+		det, err := DetectBuild(filepath.Join(cloneDir, contextDir), w.Cfg.CaddyImage, spec.ContainerPort, spec.Command)
+		if err != nil {
+			return "", commit, err
+		}
+		dockerfilePath = filepath.Join(workDir, "Dockerfile.podploy-"+det.Kind)
+		if err := os.WriteFile(dockerfilePath, []byte(det.Dockerfile), 0600); err != nil {
+			return "", commit, err
+		}
+		log("==> No Dockerfile found; detected " + strings.Join(det.Notes, ", "))
+		log("==> Generated Dockerfile:")
+		for _, l := range strings.Split(strings.TrimRight(det.Dockerfile, "\n"), "\n") {
+			log("    " + l)
+		}
+	} else {
+		return "", commit, fmt.Errorf("Dockerfile %s: %w. Check the Dockerfile path in the app settings, or switch the build type to auto-detect", spec.Dockerfile, derr)
 	}
 	w.setStage(deploymentID, "build")
 	image := fmt.Sprintf("localhost/podploy-%s:%s", spec.Slug, tag)

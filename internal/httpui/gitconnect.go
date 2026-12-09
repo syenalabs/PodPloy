@@ -402,6 +402,11 @@ func (s *Server) gitConnectionImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "provider returned an unsupported clone URL")
 		return
 	}
+	// Importing the same repository twice reuses the first import.
+	if existing, _ := s.DB.Query(`SELECT id FROM repositories WHERE connection_id=? AND lower(full_name)=lower(?)`, c.ID, repo.FullName); len(existing) > 0 {
+		writeJSON(w, 200, map[string]any{"id": existing[0]["id"], "existing": true, "default_branch": repo.DefaultBranch})
+		return
+	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		name = repo.FullName
@@ -446,7 +451,7 @@ func (s *Server) gitConnectionImport(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, _ := s.session(r)
 	s.auditEvent(sess.Username, "repository.import", strconv.FormatInt(id, 10), c.Provider+" "+repo.FullName)
-	writeJSON(w, 201, map[string]any{"id": id, "warning": warning})
+	writeJSON(w, 201, map[string]any{"id": id, "warning": warning, "default_branch": branch})
 }
 
 // githubAppWebhook receives push events for every repository the App is

@@ -103,6 +103,13 @@ func main() {
 			}
 			c()
 		}
+		if hook := get("notify_webhook_url"); hook != "" {
+			ctx, c := context.WithTimeout(context.Background(), 12*time.Second)
+			if e := (notify.Webhook{URL: hook}).Send(ctx, message); e != nil {
+				log.Printf("Chat webhook notification failed: %v", e)
+			}
+			c()
+		}
 		host := get("smtp_host")
 		if host != "" {
 			port, _ := strconv.Atoi(get("smtp_port"))

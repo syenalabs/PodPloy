@@ -190,8 +190,8 @@ func (s *AppSpec) Normalize() error {
 		if s.BuildType == "" {
 			s.BuildType = BuildDockerfile
 		}
-		if s.BuildType != BuildDockerfile && s.BuildType != BuildStatic {
-			return fmt.Errorf("build type must be dockerfile or static")
+		if s.BuildType != BuildDockerfile && s.BuildType != BuildStatic && s.BuildType != BuildAuto {
+			return fmt.Errorf("build type must be auto, dockerfile or static")
 		}
 		if s.Dockerfile == "" {
 			s.Dockerfile = "Dockerfile"

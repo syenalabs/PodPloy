@@ -125,6 +125,8 @@ func (s *Server) routes() {
 	m.Handle("GET /api/settings", s.auth(http.HandlerFunc(s.settingsGet)))
 	m.Handle("POST /api/settings/telegram", s.auth(http.HandlerFunc(s.telegramSave)))
 	m.Handle("POST /api/settings/telegram/test", s.auth(http.HandlerFunc(s.telegramTest)))
+	m.Handle("POST /api/settings/webhook", s.auth(http.HandlerFunc(s.notifyWebhookSave)))
+	m.Handle("POST /api/settings/webhook/test", s.auth(http.HandlerFunc(s.notifyWebhookTest)))
 	m.Handle("POST /api/settings/email", s.auth(http.HandlerFunc(s.emailSave)))
 	m.Handle("POST /api/settings/email/test", s.auth(http.HandlerFunc(s.emailTest)))
 	m.Handle("POST /webhooks/github/{id}", http.HandlerFunc(s.githubWebhook))
