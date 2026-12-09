@@ -567,14 +567,40 @@ func (w *Worker) settleDelay() time.Duration {
 // logUnitTail copies the last lines of the app container's output into the
 // deployment log so a failed start explains itself.
 func (w *Worker) logUnitTail(ctx context.Context, unit string, log func(string)) {
-	out, err := exec.CommandContext(ctx, "journalctl", "--user", "-u", unit, "-n", "40", "--no-pager", "-o", "cat").CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) == "" {
+	out, err := exec.CommandContext(ctx, "journalctl", "--user", "-u", unit, "-n", "300", "--no-pager", "-o", "cat").CombinedOutput()
+	if err != nil {
+		return
+	}
+	lines := usefulServiceOutput(string(out), 40)
+	if len(lines) == 0 {
 		return
 	}
 	log("==> Last service output:")
-	for _, l := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+	for _, l := range lines {
 		log("    " + l)
 	}
+}
+
+var (
+	podmanEventRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ [+-]\d{4} \S+ m=`)
+	containerIDRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+// usefulServiceOutput drops Podman's event chatter and container IDs from
+// journal output, keeping the application's own lines and systemd's verdicts.
+func usefulServiceOutput(text string, max int) []string {
+	var keep []string
+	for _, l := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(l)
+		if t == "" || podmanEventRe.MatchString(t) || containerIDRe.MatchString(t) {
+			continue
+		}
+		keep = append(keep, t)
+	}
+	if len(keep) > max {
+		keep = keep[len(keep)-max:]
+	}
+	return keep
 }
 
 // pruneImages removes release images of this app beyond the newest
