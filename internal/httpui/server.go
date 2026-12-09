@@ -1,7 +1,9 @@
 package httpui
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -187,26 +190,55 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	b, e := webFS.ReadFile("web/index.html")
+	servePage(w, "web/index.html")
+}
+
+var (
+	assetVersionsOnce sync.Once
+	assetVersions     map[string]string
+)
+
+// assetVersion is a short content hash of an embedded web asset.
+func assetVersion(name string) string {
+	assetVersionsOnce.Do(func() {
+		assetVersions = map[string]string{}
+		entries, _ := webFS.ReadDir("web")
+		for _, e := range entries {
+			b, err := webFS.ReadFile("web/" + e.Name())
+			if err != nil {
+				continue
+			}
+			sum := sha256.Sum256(b)
+			assetVersions[e.Name()] = hex.EncodeToString(sum[:6])
+		}
+	})
+	return assetVersions[name]
+}
+
+var staticRef = regexp.MustCompile(`/static/([A-Za-z0-9._-]+\.(?:js|css))`)
+
+// servePage serves an HTML page with versioned asset URLs (?v=<hash>) so a new
+// build can never be paired with cached JavaScript or CSS from an old one.
+func servePage(w http.ResponseWriter, path string) {
+	b, e := webFS.ReadFile(path)
 	if e != nil {
 		http.Error(w, e.Error(), 500)
 		return
 	}
+	out := staticRef.ReplaceAllFunc(b, func(m []byte) []byte {
+		name := string(staticRef.FindSubmatch(m)[1])
+		return []byte("/static/" + name + "?v=" + assetVersion(name))
+	})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write(b)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write(out)
 }
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.session(r); ok {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	b, e := webFS.ReadFile("web/login.html")
-	if e != nil {
-		http.Error(w, e.Error(), 500)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write(b)
+	servePage(w, "web/login.html")
 }
 func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/static/")
@@ -217,6 +249,14 @@ func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 	b, e := webFS.ReadFile("web/" + name)
 	if e != nil {
 		http.NotFound(w, r)
+		return
+	}
+	// Revalidate every time: a browser or Cloudflare holding an old app.js
+	// next to a new index.html breaks every button on the page.
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", `"`+assetVersion(name)+`"`)
+	if r.Header.Get("If-None-Match") == `"`+assetVersion(name)+`"` {
+		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	if strings.HasSuffix(name, ".css") {

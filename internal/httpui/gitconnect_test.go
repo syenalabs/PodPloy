@@ -38,3 +38,15 @@ func TestGitHubLoginOK(t *testing.T) {
 		t.Fatal("github login validation")
 	}
 }
+
+func TestPagesUseVersionedAssets(t *testing.T) {
+	w := httptest.NewRecorder()
+	servePage(w, "web/index.html")
+	body := w.Body.String()
+	if !strings.Contains(body, "/static/app.js?v="+assetVersion("app.js")) || assetVersion("app.js") == "" {
+		t.Fatal("index.html must reference a versioned app.js")
+	}
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("pages must not be cached")
+	}
+}

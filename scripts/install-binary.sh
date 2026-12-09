@@ -49,7 +49,9 @@ if [[ "$LINGER" != "yes" ]]; then
 fi
 
 systemctl --user daemon-reload
-systemctl --user enable --now podploy.service
+systemctl --user enable podploy.service
+# restart (not just start) so a re-install replaces the running old binary
+systemctl --user restart podploy.service
 
 printf '\nPodploy binary installed.\n'
 printf 'Binary: %s/podploy\n' "$BIN_DIR"
