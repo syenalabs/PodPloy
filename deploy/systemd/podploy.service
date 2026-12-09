@@ -1,0 +1,18 @@
+[Unit]
+Description=Podploy self-hosted Podman deployment control plane
+Documentation=https://github.com/syenalabs/podploy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+EnvironmentFile=-%h/.config/podploy/.env
+ExecStart=%h/.local/bin/podploy serve
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

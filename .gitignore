@@ -1,0 +1,31 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Go build artifacts
+/bin/
+/podploy
+*.test
+*.out
+
+# Runtime state
+/data/
+/logs/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python/Node artifacts (future tooling only)
+__pycache__/
+.venv/
+venv/
+node_modules/
+dist/
+
+# Editors and OS files
+.idea/
+.vscode/
+.DS_Store
