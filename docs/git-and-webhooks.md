@@ -44,6 +44,12 @@ Gitea signature: `X-Gitea-Signature` (hex HMAC-SHA256); GitHub-compatible signat
 
 The handler verifies the signature against the raw request body, ignores non-push events and non-branch refs, matches the pushed branch to applications, then queues deployment or approval records.
 
+## Deploy hooks, watch paths and delivery log
+
+- **Deploy hook.** On an application's *Webhooks & triggers* tab, generate a deploy-hook URL. `POST` to it (no body needed) to queue a deploy of the configured branch from any CI system. Regenerating the URL invalidates the old one. Treat it like a password.
+- **Watch paths.** Optional, one path prefix per line (for example `services/api/`). A push only deploys the app when at least one changed file is under a watched path. Manual deploys and deploy hooks always run.
+- **Delivery log.** Every webhook PodPloy receives is recorded with its outcome (queued, ignored and why, or rejected for a bad signature) and shown on the app page.
+
 ## Build execution
 
 Podploy uses a shallow branch clone, then Podman builds the Dockerfile. Private Git credentials are passed through Git's environment-based HTTP extra-header configuration, not written into the clone URL or command line. Redirects are disabled while the temporary authorization header is active to reduce credential-forwarding risk.

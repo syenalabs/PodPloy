@@ -91,9 +91,13 @@ Open the dashboard by using the configured route or, for local testing, `http://
 
 1. In **Git sources**, click **Connect GitHub** (creates and installs a private GitHub App) or **Connect Gitea** (OAuth2), then import a repository. See [docs/git-and-webhooks.md](docs/git-and-webhooks.md). A manual HTTPS clone URL + access token is still available as a fallback.
 2. Set a strong webhook secret.
-3. In **Applications**, click **New application**. Choose the repository, branch, Dockerfile path, build context and optional build arguments, then the container port, host port, network, environment variables, volumes and runtime limits (see *Application settings* below).
+3. In **Applications**, click **New application**. Pick a repository (repos from connected accounts are listed and imported on the spot), a branch, the build type (**Auto-detect**, Dockerfile or Static site), Dockerfile path, build context and optional build arguments, then the container port, host port, network, environment variables, volumes and runtime limits (see *Application settings* below).
 4. Configure the webhook URL shown in the dashboard. GitHub/Gitea push events are checked against an HMAC-SHA256 signature before jobs are queued.
 5. Choose automatic deployment or manual approval. The native Go worker clones the branch, builds with Podman, writes a Quadlet, reloads user systemd, restarts the service, and runs the optional HTTP health check.
+
+Each application has its own page with live build logs and a stage tracker, deployment history with commit message and author, one-click rollback or rebuild of any past commit, live runtime logs, resource usage, a webhook delivery log, and a secret deploy-hook URL for triggering deploys from any CI system (`curl -X POST <hook-url>`). Watch paths limit a push-triggered deploy to changes under given folders (for monorepos). A new push supersedes older queued builds of the same app.
+
+**Auto-detect** builds a repository that has no Dockerfile: Node.js (npm, pnpm, yarn or bun), Python (Django, FastAPI or Flask through Procfile, requirements.txt or pyproject.toml), Go modules and plain static sites. The generated Dockerfile is printed in the build log; commit it to the repo when you want to customise it. The app should listen on `$PORT` (set to the container port).
 
 Scheduled deployments are stored in SQLite and are evaluated by the worker scheduler every five seconds. They survive a Podploy service restart. If an application requires approval, a scheduled job becomes `waiting_approval` when its scheduled time arrives.
 

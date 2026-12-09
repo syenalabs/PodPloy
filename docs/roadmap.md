@@ -29,7 +29,8 @@ The flow every user needs: pick a repository, build, deploy, see logs and status
 - [x] **Static-site build type.** Deploy a plain HTML/JS site (or a built `dist/` folder) without writing a Dockerfile; PodPloy serves it with Caddy.
 - [ ] Commit status checks posted back to GitHub/Gitea (needs `statuses: write` on the GitHub App).
 - [ ] Pull-request preview deployments on temporary hostnames.
-- [ ] Buildpack-style auto-detection for Node, Python and Go projects without a Dockerfile.
+- [x] **Auto-detect builds.** Repos without a Dockerfile are detected (Node with npm/pnpm/yarn/bun, Python with Django/FastAPI/Flask, Go, static HTML) and a Dockerfile is generated and shown in the build log. This is the default build type.
+- [x] **Repo picker.** The app dialog lists repositories from connected GitHub/Gitea accounts and imports the chosen one in place.
 - [ ] Build cache volumes and parallel builds on multi-core hosts.
 
 ## 2. Operating apps
@@ -39,6 +40,7 @@ The flow every user needs: pick a repository, build, deploy, see logs and status
 - [x] **Start / stop / restart** from the app page.
 - [x] **Automatic routing.** Changing an app's public hostname regenerates the Caddy routes and reloads Caddy automatically once the edge is set up; no separate "apply edge" step.
 - [x] **Richer notifications.** Telegram/email messages include app, commit, message, duration and a dashboard link.
+- [x] **Slack/Discord notifications** through an incoming-webhook URL in Settings, with a test button.
 - [ ] Scheduled jobs (cron) inside an app's container.
 - [ ] Health-check history and uptime graph per app.
 - [ ] Log search and download.
